@@ -2,7 +2,7 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "城防：运行全部测试",
+      "label": "Citadel：运行全部测试",
       "type": "process",
       "command": "${workspaceFolder}/.venv/bin/python",
       "args": ["-m", "pytest", "-q"],
@@ -11,7 +11,7 @@
       "presentation": { "reveal": "always", "clear": true, "panel": "dedicated" }
     },
     {
-      "label": "城防：启动本地演练",
+      "label": "Citadel：启动本地演练",
       "type": "process",
       "command": "${workspaceFolder}/.venv/bin/python",
       "args": ["-m", "citadel", "serve"],
@@ -27,7 +27,7 @@
       "presentation": { "reveal": "always", "panel": "dedicated", "clear": false }
     },
     {
-      "label": "城防：同步并验签情报",
+      "label": "Citadel：同步并验签情报",
       "type": "process",
       "command": "${workspaceFolder}/.venv/bin/python",
       "args": ["-m", "citadel", "sync"],
@@ -35,7 +35,7 @@
       "presentation": { "reveal": "always", "panel": "dedicated" }
     },
     {
-      "label": "城防：查看运行态势",
+      "label": "Citadel：查看运行态势",
       "type": "process",
       "command": "${workspaceFolder}/.venv/bin/python",
       "args": ["-m", "citadel", "status"],
@@ -43,7 +43,7 @@
       "presentation": { "reveal": "always", "panel": "dedicated" }
     },
     {
-      "label": "城防：运行完整性巡检",
+      "label": "Citadel：运行完整性巡检",
       "type": "process",
       "command": "${workspaceFolder}/.venv/bin/python",
       "args": ["-m", "citadel", "integrity", "check"],
@@ -52,4 +52,3 @@
     }
   ]
 }
-

@@ -8,11 +8,13 @@
     "upstream": null,
     "demo_site": "demo_site/index.html",
     "trust_client_ip_header": true,
+    "trusted_proxies": [],
     "max_body_bytes": 65536
   },
   "control": {
     "host": "127.0.0.1",
-    "port": 8787
+    "port": 8787,
+    "allow_remote": false
   },
   "protection": {
     "auto_ban": true,
@@ -62,4 +64,3 @@
   },
   "retention_days": 14
 }
-

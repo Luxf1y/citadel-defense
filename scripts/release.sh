@@ -25,7 +25,7 @@ if ! git remote get-url origin >/dev/null 2>&1; then
 fi
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 if [[ "$BRANCH" != "main" ]]; then
-  echo "请在 main 分支发布（当前为 $BRANCH）" >&2; exit 1
+  echo "请在 main 分支发布（当前为 ${BRANCH}）" >&2; exit 1
 fi
 if [[ "$DRY_RUN" == "0" ]] && ! git diff --quiet; then
   echo "检测到未暂存改动；发布脚本会把它们一并提交，故先中止。请先检查并提交/暂存或清理改动。" >&2
@@ -84,7 +84,7 @@ if git rev-parse -q --verify "refs/tags/v$NEW" >/dev/null; then
   echo "tag v$NEW 已存在，不能重复发布" >&2; exit 1
 fi
 
-echo "城防发布: v$OLD -> v$NEW"
+echo "Citadel 发布: v$OLD -> v$NEW"
 echo "更新说明: $SUMMARY"
 if [[ "$DRY_RUN" == "1" ]]; then
   echo "[dry-run] 已更新版本文件；接下来会运行测试、提交、打 tag 并推送。"

@@ -1,98 +1,129 @@
-# 城防 Citadel — 架构与安全模型
+# Citadel — 架构与安全模型
 
 ## 1. 设计目标
 
-城防是一个**本地运行的、可测试的、可逆的**分层主动防御 MVP：
+Citadel 是一个**本地运行、可部署、可审计**的入口防护与安全运营系统：
 
-- 把封禁决策放在最外层：活跃封禁名单在逐请求处理的一开始就生效。
-- 把“主动”做实：风险评分达到阈值自动封禁、定时同步并验签情报、自动更新 WAF 规则、周期巡检文件完整性、推送到 Webhook。
-- 用“古城的六层”组织心智：每一层有独立职责与可观测事件，而不是一个单体的 `if bad_ip`。
-- 让每项动作有边界：不因封禁误伤控制面，不接受未验签的远程内容，不做任何外发“报复”。
+- 在请求路径最前面执行封禁名单，再按顺序执行令牌桶限流、诱饵检测、WAF、风险评分与自动封禁；
+- 用明确的检测/响应分层组织事件，而不是把所有判断写成一个 `if bad_ip`；
+- 把运营动作做实：签名情报更新、完整性巡检、告警确认/指派/解决、白名单变更、API 令牌、事件接入、证据导出；
+- 每项动作都有边界和审计：不因封禁误伤控制面，不接受未验签的远程内容，不做任何外发“报复”。
 
-它不是以下东西：不是杀毒引擎，不是 DDoS 清洗服务，不是对公网开放即可用的 WAF 商业替代品，也不执行漏洞利用。
+它不是杀毒引擎、DDoS 清洗服务或已获认证的商业 WAF；安全边界和未包含能力见 README 与 `SECURITY.md`。
 
 ## 2. 组件
 
 | 组件 | 位置 | 职责 |
 |---|---|---|
-| 网关 | `citadel/gateway.py` | 监听受保护入口、解析请求、执行决策、返回 403/429/诱饵或代理上游 |
-| 决策引擎 | `citadel/engine.py` | 逐请求执行：白名单 → 活跃封禁 → 令牌桶 → 诱饵 → WAF → 风险评分/自动封禁 |
-| 规则引擎 | `citadel/rules.py` | 12 条不可覆盖的核心规则 + 签名情报包提供的声明式正则；编译与良性流量自检 |
+| 网关 | `citadel/gateway.py` | 监听入口、解析请求与可信代理头、执行决策、返回 403/429/诱饵或代理上游 |
+| 决策引擎 | `citadel/engine.py` | 白名单 → 活跃封禁 → 令牌桶 → 诱饵 → WAF → 风险评分/自动封禁 |
+| 规则引擎 | `citadel/rules.py` | 12 条不可覆盖的核心规则 + 签名情报包提供的声明式正则；良性样本自检 |
 | 安全策略 | `citadel/policy.py` | `BanPolicy` 地址护栏、`TokenBucketLimiter`、`RiskTracker` 滑动窗口 |
-| 状态库 | `citadel/store.py` | SQLite 事件、封禁名册、情报版本、元数据（WAL 模式） |
-| 情报更新 | `citadel/feeds.py` + `citadel/service.py` | Ed25519 验签、SHA-256 文件校验、单调版本防回滚、声明式规则白名单校验与原子应用 |
-| 内墙 | `citadel/integrity.py` | 对配置目录做 SHA-256 基线，发现新增/删除/修改并产生高危事件 |
-| 烽火台 | `citadel/beacon.py` | 轮询高危事件并批量投递 Webhook，带冷却与失败重试 |
-| 封禁驱动 | `citadel/enforcement.py` | 默认 `dry_run`（仅网关层）；可选 `pf` 驱动只维护独立 PF 表 |
-| 控制台 | `citadel/control.py` + `citadel/static/` | 仅 loopback 的管理 API、静态单页界面、演练接口 |
-| 调度器 | `citadel/scheduler.py` | 周期情报同步、完整性检查、封禁同步、保留期清理 |
+| 状态库 | `citadel/store.py` | SQLite：`events`、`bans`、`feed_history`、`meta`、`alerts`、`api_tokens`、`allowlist_entries` |
+| 服务层 | `citadel/service.py` | 情报、封禁、白名单、告警、令牌、事件接入、指标、健康与证据 |
+| 控制面 | `citadel/control.py` + `citadel/static/` | 带 RBAC 的 JSON API、单页控制台、Prometheus 指标、静态资源（CSP） |
+| 情报更新 | `citadel/feeds.py` | Ed25519 验签、SHA-256 文件校验、单调版本防回滚、规则包白名单与原子应用 |
+| 完整性 | `citadel/integrity.py` | 对配置目录做 SHA-256 基线，发现新增/删除/修改并产生高危告警 |
+| Webhook | `citadel/beacon.py` | 轮询高危事件并批量投递，带冷却与失败重试 |
+| 封禁驱动 | `citadel/enforcement.py` | 默认 `dry_run`（仅网关层）；可选 macOS PF 驱动只维护独立 PF 表 |
+| 调度器 | `citadel/scheduler.py` | 周期情报同步、完整性检查、封禁同步、Webhook 轮询、保留期清理 |
 | 演练器 | `citadel/simulator.py` | 只向 `127.0.0.1` 网关发送训练流量，来源使用 RFC 5737/3849 文档地址 |
 
 ## 3. 请求流水线
 
 ```mermaid
 sequenceDiagram
-    participant C as 客户端（来源 IP）
+    participant C as 客户端
+    participant P as TLS 代理（可选）
     participant G as Citadel 网关
     participant E as 决策引擎
     participant S as SQLite 状态库
     participant U as 受保护上游 / 演示站
 
-    C->>G: HTTP 请求
-    G->>G: 读取上限内的 body、解析 URL、确认来源 IP
-    alt 来源 IP 命中白名单
-        E-->>G: allow（记录白名单）
-    else 名册中存在生效封禁
-        E->>S: 写 request.blocked 事件
-        E-->>G: 403，外层城墙直接拦截
+    C->>P: HTTPS 请求
+    P->>G: 127.0.0.1:8080（可信代理 XFF）
+    G->>G: 解析来源 IP、读取上限内 body 与 URL
+    G->>E: RequestView
+    alt 白名单
+        E-->>G: allow（审计）
+    else 活跃封禁
+        E->>S: request.blocked 事件（可进入告警队列）
+        E-->>G: 403
     else 令牌桶耗尽
-        E->>S: 记录 request.throttled，风险 +15
-        E->>E: 必要时自动封禁
+        E->>S: request.throttled / 风险 +15
         E-->>G: 429 + Retry-After
-    else 路径命中诱饵
-        E->>S: 记录 request.deceived，风险 +100
-        E->>E: 自动封禁 + 清零风险与令牌桶
-        E-->>G: 200 伪造响应（fake .env / fake 登录页）
+    else 诱饵路径
+        E->>S: request.deceived / 风险 +100 / 可自动封禁
+        E-->>G: 200 纯虚构响应
     else WAF 命中
-        E->>S: 记录 request.blocked + rule_ids + 脱敏证据
-        E->>E: 风险分累计，必要时自动封禁
-        E-->>G: 403（可带短 Tarpit 延迟）
+        E->>S: request.blocked + rule_ids + 截断证据
+        E->>E: 风险累计，必要时自动封禁
+        E-->>G: 403（可选短延迟）
     else 通过
-        E->>S: 记录 request.allowed
+        E->>S: request.allowed
         E-->>G: allow
     end
-    G->>U: 允许时透传（或返回演示站/诱饵）
+    G->>U: 允许时转发
     U-->>G: 响应
     G-->>C: 加安全响应头后返回
 ```
 
-> 在 `demo` 配置下，网关绑定 `127.0.0.1`，并只在来源套接字位于回环地址时接受 `X-Citadel-Client-IP`。这样演练可以为不同“虚构来源”分别累计风险，却不会把这个头暴露到非回环网络。`production` 配置强制该开关为关闭。
+### 3.1 各层触发与效果
 
-### 3.1 各层的触发与效果
-
-| 层 | 触发 | 响应 | 风险/封禁 |
+| 层（事件 `layer`） | 触发 | 响应 | 风险/封禁 |
 |---|---|---|---|
-| 外墙 · 封禁名册 | 当前 IP 有未撤销、未过期的封禁 | HTTP 403 JSON | 下次请求直接拦截；不再进入后续层 |
-| 护城河 · 令牌桶 | 每个来源独立令牌桶（默认容量 12、0.25 个/秒） | HTTP 429 + `Retry-After` | 每次 +15；可触发自动封禁 |
-| 瓮城 · 诱饵 | 配置的诱饵路径，如 `/.env`、`/admin`、`/wp-login.php` | HTTP 200 + 纯虚构配置/登录页 | 每次 +100；基本一次触发封禁 |
-| 外墙内侧 · WAF | 核心规则 + 签名规则包的正则命中 | HTTP 403 | 按规则分值累计（35–65/次） |
-| 内墙 | 基线文件被增/删/改 | 无自动回滚；事件流高危告警 | 不改变请求路由；交给管理员研判 |
-| 烽火台 | 新事件 | 控制台流 + 可选 Webhook | 不改变请求路由 |
-| 帅帐 | 管理员/CLI/调度器动作 | 验签更新规则、封禁/解封、证据导出 | 审计留痕 |
+| 边界防护 `outer_wall` | 当前 IP 有未撤销、未过期封禁 | HTTP 403 JSON | 直接拦截 |
+| 速率限制 `moat` | 每来源令牌桶（默认容量 12、0.25 个/秒） | 429 + `Retry-After` | 每次 +15 |
+| 诱饵检测 `barbican` | 配置的路径如 `/.env`、`/admin`、`/wp-login.php` | 200 + 纯虚构配置/登录页 | 每次 +100；通常一次触发封禁 |
+| 文件完整性 `inner_wall` | 基线文件被增/删/改 | 不自动回滚；高危告警 | 不改变请求路由 |
+| 告警通知 `beacon` | 新高危事件 | 告警队列 + 可选 Webhook | 不改变请求路由 |
+| 策略与情报 `keep` | 管理员/CLI/调度动作 | 验签更新规则、封禁/解封、证据导出 | 审计留痕 |
+| 外部接入 `ingest` | 外部 Agent 推送事件 | 写入事件流，高危事件生成告警 | 不直接改封禁（由运营人员判断） |
 
-WAF 检查 `path`、`query`、`body`、`user_agent`、`method`，并对 URL 编码最多解码两次后再匹配，以覆盖常见单/双重编码绕过。每个字段截断到 16 KB，匹配不执行任何下载内容。
+WAF 检查 `path`、`query`、`body`、`user_agent`、`method`，对 URL 最多解码两次后匹配，以覆盖常见编码绕过；字段截断到 16 KB，不执行任何下载内容。
 
 ### 3.2 自动封禁
 
 - 阈值默认 `80`；窗口默认 `900` 秒（内存滑动窗口）。
-- 达到阈值且 `auto_ban=true` 时，写入名册并记录 `ban.auto` 事件。
-- 24 小时内重复自动封禁会令时长递增：`ban_minutes × 24h 内自动封禁次数`，上限 `max_ban_minutes`。
-- 封禁后清零该 IP 的风险窗口与令牌桶，避免立即重复触发。
-- 策略护栏：白名单、回环、链路本地、组播、未指定地址永远不封；生产环境拒绝所有非全局地址；演练模式仅额外放行 RFC 5737 / RFC 3849 文档地址。
+- 达到阈值且 `auto_ban=true` 时写入封禁名单并记录 `ban.auto`。
+- 24 小时内重复自动封禁会递增时长：`ban_minutes × 24h 内自动封禁次数`，上限 `max_ban_minutes`。
+- 封禁后清零该 IP 的风险窗口与令牌桶。
+- 护栏：白名单优先；回环、链路本地、组播、未指定地址永不封；生产拒绝所有非全局地址；demo 额外允许 RFC 5737 / RFC 3849 文档地址。
 
-## 4. 签名情报与自动规则更新
+### 3.3 来源 IP 与可信代理
 
-### 4.1 清单格式
+- 默认只使用 TCP 对端地址。网关忽略 `X-Forwarded-*`，直到对端地址属于 `gateway.trusted_proxies`。
+- 仅当对端是可信代理时，才解析 `X-Forwarded-For`：从左到右的列表中**从右向左找第一个非可信地址**，避免信任客户端伪造的链头。
+- `demo` 模式允许 loopback 对端通过 `X-Citadel-Client-IP` 模拟来源；`production` 强制关闭该 header 信任。
+- 控制台反向代理的客户端 IP 不参与封禁策略；控制面应放在 VPN/身份感知代理后。
+
+## 4. 告警队列与事件归并
+
+- 在 SQLite 中，`Store.add_event()` 插入事件时同步检查是否触发告警。
+- 触发条件：`severity` 为 `high` 或 `critical`，并且类型属于 `ban.auto`、`request.blocked`、`request.deceived`、`integrity.changed`、`feed.rejected`、`system.enforcement_error`、`beacon.failed`、`upstream.error`，或任何 `ingest.*`。
+- 归并 fingerprint = `type|ip`（无 IP 用 `global`）。最近 30 分钟内相同 fingerprint 的 `open`/`acknowledged` 告警会被更新：`occurrences += 1`、`last_seen`、严重级别取更高、`event_id` 指向最新事件；否则新建 `open` 告警。
+- 状态 `open → acknowledged → resolved`，保存 `assignee`、`note`、`updated_at`；更新会写 `alert.updated` 审计事件。
+- 告警是**运营队列**，不是唯一原始证据；事件仍完整保留在 `events` 中。被合并的告警 `description` 保存最近事件 details 的 JSON 文本（截断 1200 字符）。
+
+## 5. 访问控制与 API
+
+- 引导管理员令牌保存在 `data_dir/admin_token`（600），角色固定 `admin`。
+- API 令牌通过在 `api_tokens` 中保存 SHA-256 哈希；明文仅在 `POST /api/tokens` 响应中返回一次。`prefix` 供人工识别，`last_used_at` 每次认证更新，`revoked_at` 立即失效。
+- 角色：`viewer`（读）、`analyst`（读 + 处置）、`admin`（全部）、`ingest`（仅事件接入）。每个 `/api/*` 都在控制层检查角色。
+- 令牌在浏览器存于 `sessionStorage`。URL fragment `#token=` 不会发往服务器，前端读取后立即用 `history.replaceState` 清除。
+- 外部事件接入：`POST /api/ingest/events`，1–100 条、128 KiB 上限；type 校验后加 `ingest.` 前缀，details 上限 8 KiB，附 `source` 与 `ingest_actor`；高危/严重事件触发告警归并。
+- 完整端点与权限矩阵见 `docs/API.md`。
+
+## 6. 白名单
+
+- 配置快照中的 `protection.allowlist` + 动态表 `allowlist_entries` 合并为运行中的 `BanPolicy.allowlist`。
+- 动态添加 CIDR 后立即刷新，并撤销**落入该网段**的 active ban（写 `allowlist.added` 审计事件），同时 `sync_enforcement()`。
+- 不允许 `/0`；配置快照项不能在控制台/API 中移除。
+- 进程启动时从数据库恢复动态白名单；修改白名单不需要重启。
+
+## 7. 签名情报与自动规则更新
+
+### 7.1 清单格式
 
 `feeds/manifest.json`：
 
@@ -112,52 +143,55 @@ WAF 检查 `path`、`query`、`body`、`user_agent`、`method`，并对 URL 编�
 
 流程：
 
-1. 从 `feeds.manifest` 指定的本地路径或 HTTPS URL 读取，限制大小。
-2. 去掉 `signature`，以排序键、无多余空格的 canonical JSON 对 Ed25519 签名验签。
-3. 校验 `version` 是整数且不小于已应用版本（防回滚）。
-4. 逐文件读取并核对 SHA-256，限制总大小与文件名（禁止路径分隔符）。
-5. IP 条目只接受合法 IP 与 ISO 到期时间；规则只接受白名单字段、受限长度正则、1–100 分与受控 severity。
-6. `validate_custom_pack` 会拒绝 `core.*` 保留 ID，且用内置良性样本和规则包可选的 `tests` 自测，避免新规则误杀正常流量。
-7. 仍在 SQLite 事务中写入：封禁增量、规则快照、版本元数据、更新历史；出错则回滚到旧版本。
+1. 从 `feeds.manifest` 的本地路径或 HTTPS URL 读取，限制大小；
+2. 去掉 `signature`，以排序键、无多余空格的 canonical JSON 对 Ed25519 验签；
+3. `version` 必须是整数且不低于已应用版本（防回滚）；
+4. 逐文件核对 SHA-256，限制总大小与文件名（禁止路径分隔符）；
+5. IP 条目校验合法 IP 与 ISO 到期时间；规则只接受白名单字段、受限正则、1–100 分与受控 severity；
+6. 拒绝 `core.*` 保留 ID，并用内置良性样本与可选 `tests` 自测规则；
+7. 在 SQLite 事务中写入规则快照、封禁增量、版本元数据和历史；出错整体回滚。
 
-调度器每 `feeds.sync_seconds`（默认 300 秒）调用同一个流程。`demo` 中首次启动立即应用包内附带的版本。版本相同返回 `up_to_date`，不产生新事件。
+调度器每 `feeds.sync_seconds`（默认 300 秒）重跑同一流程。`demo` 首次启动立即应用包内版本；相同版本返回 `up_to_date`。
 
-### 4.2 人工解封与情报冲突
+### 7.2 人工解封与情报冲突
 
-- 手动/自动封禁优先级高于情报：若同一 IP 已经生效，情报刷新不会覆盖它。
-- 管理员解封会写入 `revoked_at`。**同一条仍在的情报不会在下次同步时把这个 IP 重新封禁**——人工的明确决定会保留，直到管理员再次手动封禁它。
-- 如果情报移除了某 IP，`threat_feed` 来源的封禁会被置为到期（`feed_removed`）。
+- 手动/自动封禁优先于情报：同一 IP 已经生效时，情报刷新不会覆盖它；
+- 管理员解封写入 `revoked_at`。同一条仍在的情报**不会**在下次同步时重新封禁该 IP，直到管理员再次手动封禁；
+- 情报移除的 IP，其 `threat_feed` 封禁以 `feed_removed` 失效。
 
-### 4.3 Demo 密钥说明
+### 7.3 Demo 密钥
 
-仓库内的 `feeds/demo_private.pem` 与 `feeds/demo_public.pem` **仅用于本地演练**。任何正式环境都必须用 `scripts/generate_feed_keys.py` 生成新密钥，把私钥离线保管，只把公钥路径配置给服务，并替换 `feeds/manifest.json` 与对应包。
+`feeds/demo_private.pem` 与 `feeds/demo_public.pem` 仅用于本地演练。生产必须用 `scripts/generate_feed_keys.py` 生成新密钥，把私钥离线保管，只配置公钥路径，并替换清单与对应情报包。
 
-## 5. 内墙完整性
+## 8. 完整性
 
-- 监控路径来自 `integrity.watch_paths`；忽略常见缓存目录和 `.DS_Store`（可配置）。
-- 基线保存绝对路径、SHA-256、大小与 `mtime_ns`；**不保存文件内容，不发送到情报源**。
-- 每次巡检比较新增、删除、修改。相同变化集合只记录一次高危 `integrity.changed`，避免每 30 秒重复刷屏；`signature` 改变时再次告警。
-- 内墙只读，不自动回滚；重建基线需要管理员显式执行 `python -m citadel integrity init`，因为错误的重建会接受已被篡改的状态。
+- 监控路径来自 `integrity.watch_paths`；忽略缓存目录与 `.DS_Store`（可配置）。
+- 基线保存绝对路径、SHA-256、大小与 `mtime_ns`；不保存文件内容、不外发。
+- 每次巡检比较新增、删除、修改；相同变化集合只记录一次 critical `integrity.changed`，`signature` 改变时再次告警。
+- 不自动回滚；重建基线需要管理员显式执行 `python -m citadel integrity init`，确认当前文件可信。
 
-## 6. 存储与调度
+## 9. 存储与调度
 
-- SQLite：`events`、`bans`、`feed_history`、`meta`。WAL 模式、线程锁、`busy_timeout`。
-- 状态目录默认 `.citadel-data/`，权限 700；控制台令牌 600，随机 256-bit，仅在首次需要时生成。
-- 调度器以单个守护线程周期运行：情报同步、完整性检查、封禁驱动同步（15 秒）、Webhook 轮询（3 秒）、事件保留清理（每小时）。
-- 事件默认保留 14 天。风险滑动窗口和令牌桶是内存状态，进程重启后清空；封禁名册、规则、基线、事件与情报版本持久化。
+- SQLite：`events`、`bans`、`feed_history`、`meta`、`alerts`、`api_tokens`、`allowlist_entries`，WAL 模式、线程锁、`busy_timeout`。
+- 数据目录默认 `.citadel-data/`（700）；`admin_token` 600、256-bit 随机、首次需要时生成；`integrity_baseline.json` 与 `citadel.db` 同目录。
+- 调度器单守护线程：情报同步、完整性检查、封禁驱动同步、Webhook 轮询、事件保留清理。
+- 事件默认保留 14 天（demo）/30 天（docker 模板）；风险窗口与令牌桶是内存状态，重启归零；封禁、规则、基线、事件、告警、令牌与情报版本持久化。
+- `/metrics` 每次请求即时计算指标（gauge），没有单独时序库。
 
-## 7. 控制面的边界
+## 10. 部署与控制面的边界
 
-- 控制台永远绑定 loopback；远程运维建议 SSH 隧道，而不是把控制端口暴露公网。
-- 所有 `/api/*` 都要 `Authorization: Bearer <admin_token>` 且用常量时间比较。令牌放在 URL fragment 时不会发到服务器，前端读取后会立即从地址栏和历史中清除。
-- 静态页设置了较严格的 CSP（仅 `'self'` 脚本/样式），且所有动态数据在前端渲染前做 HTML 转义。
-- 控制台只提供 JSON API，不提供任意配置写入接口；生产封禁驱动必须由管理员修改配置并重新启动。
-- 管理 API 的请求体、网关 body、URL 长度、上游响应都有硬上限。
+- 默认控制台绑定 loopback。`control.host=0.0.0.0` 只在 `mode=production` 且 `control.allow_remote=true` 时允许；容器模板显式使用该组合，并把宿主端口映射限制到 127.0.0.1。
+- 管理端应放在 VPN/身份感知代理后。应用令牌是 Authorization 的最后一道校验，不替代人员 SSO/OIDC。
+- `/healthz`、`/readyz`、`/metrics` 无认证，只应暴露在内网/VPN。
+- 静态页 CSP 仅允许 `'self'` 脚本/样式；所有动态数据渲染前 HTML 转义；API 响应带 `Cache-Control: no-store`。
+- 管理 API 请求体、网关 body、URL 长度与上游响应都有硬上限。配置支持 `${ENV_VAR}` 展开。
+- 容器以 UID 10001 运行，根文件系统可只读（数据卷 `/data` 可写）；systemd 模板限制可写路径与权限。
 
-## 8. 已知边界
+## 11. 明确边界与未包含
 
-- 这是单进程 HTTP 网关，不支持 WebSocket、流式代理、HTTP/2 与大流量 DDoS 清洗。
-- 风险窗口与令牌桶为内存状态，重启后归零；持久封禁不受影响。
-- 演示站、控制台与接口未做 HTTPS；本地 `127.0.0.1` 使用可以接受，公网部署必须放在可信 TLS 终止/反向代理之后，并重新评估客户端 IP 的可信传递方式。
-- PF 驱动在单元测试中用伪造 runner 校验命令与安全过滤；当前机器未启用 PF 联调。默认的网关层封禁与演练不需要该驱动。
-- 不实现“打回去”的能力：不扫描外部目标、不执行漏洞利用、不发起 DDoS。主动反制是本地、可逆、可审计的封禁、诱捕、拖延、告警与取证。
+- 单进程 HTTP/1.0 网关，不支持 WebSocket、流式代理、HTTP/2 与大流量 DDoS 清洗；
+- 没有 PostgreSQL、多副本高可用或主从；SQLite 单机；
+- 没有人员账号、SSO/OIDC、MFA、双人审批、多租户、外部认证/渗透测试/合规认证；
+- 没有 Linux 主机级防火墙驱动；macOS PF 是可选手工启用；
+- 风险窗口与令牌桶为内存状态，重启归零；持久封禁不受影响；
+- 不实现“打回去”：不扫描外部目标、不执行漏洞利用、不发起 DDoS；主动防御是本地、可逆、可审计的封禁、诱饵、延迟、告警与取证。

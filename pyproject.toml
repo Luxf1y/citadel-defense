@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "citadel-defense"
 version = "0.1.1"
-description = "A local, layered, reversible active-defense gateway inspired by city fortifications."
+description = "A deployable local security operations gateway with WAF, auto-ban, signed threat intel, alert triage and scoped API access."
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = ["cryptography>=41"]

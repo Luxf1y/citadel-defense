@@ -98,7 +98,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             return 0
         stats = overview["stats"]
         source = "实时控制台" if live is not None else "离线数据库快照"
-        print("城防 Citadel v%s · %s 模式 · 态势：%s · %s" % (
+        print("Citadel Security Operations v%s · %s 模式 · 态势：%s · %s" % (
             overview["version"], overview["mode"], overview["threat"]["label"], source
         ))
         print("近 24 小时：请求 %d，拦截/限流/诱捕 %d，高危事件 %d，自动封禁 %d" % (
@@ -260,7 +260,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="citadel",
-        description="城防 Citadel — 本地分层主动防御网关（默认需要 Python 3.9+ 与 cryptography）",
+        description="Citadel Security Operations — 本地主动防御网关与安全运营控制台（Python 3.9+，cryptography）",
     )
     parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -301,7 +301,7 @@ def build_parser() -> argparse.ArgumentParser:
     events.add_argument("--json", action="store_true")
     events.set_defaults(func=cmd_events)
 
-    integrity = with_config(sub.add_parser("integrity", help="内墙文件完整性"))
+    integrity = with_config(sub.add_parser("integrity", help="主机文件完整性"))
     integrity.add_argument("action", choices=["init", "check", "status"])
     integrity.set_defaults(func=cmd_integrity)
 

@@ -40,7 +40,7 @@ class DryRunEnforcer:
     def describe(self) -> Dict[str, Any]:
         return {
             "mode": self.mode,
-            "label": "演练封禁 / 网关层",
+            "label": "网关层封禁（dry_run）",
             "kernel_blocking": False,
             "note": "封禁在当前网关立即生效；系统级 PF 防火墙未启用。",
         }

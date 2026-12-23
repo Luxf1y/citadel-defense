@@ -115,7 +115,7 @@ class DefenseEngine:
             )
             return Decision("allow", 200, "outer_wall", "allowlisted")
 
-        # 外墙：先检查是否已在封禁名册中。这是所有后续逻辑的快速路径。
+        # 边界层：先检查是否已在封禁名单中。这是所有后续逻辑的快速路径。
         ban = self.store.get_ban(ip, now=stamp)
         if ban and ban["active"]:
             self._log(
@@ -134,7 +134,7 @@ class DefenseEngine:
             )
             return Decision("block", 403, "outer_wall", "active_ban")
 
-        # 护城河：每来源令牌桶。超限来源累积风险，达到阈值即落入封禁名册。
+        # 速率层：每来源令牌桶。超限来源累积风险，达到阈值即进入封禁名单。
         rate = self.limiter.check(ip, now=stamp)
         if not rate.allowed:
             score = self.risk.add(ip, 15, now=stamp)
@@ -142,7 +142,7 @@ class DefenseEngine:
                 "moat",
                 "request.throttled",
                 "medium",
-                "护城河限流：令牌桶耗尽",
+                "速率限制：令牌桶耗尽",
                 request,
                 action="throttle",
                 details={
@@ -164,14 +164,14 @@ class DefenseEngine:
                 ban_created=ban_created,
             )
 
-        # 瓮城：诱饵路径。绝不执行请求，只返回纯伪造内容并给来源记高风险。
+        # 诱饵层：绝不执行请求，只返回纯伪造内容并给来源记高风险。
         if self._is_honeypot(request.path):
             score = self.risk.add(ip, 100, now=stamp)
             self._log(
                 "barbican",
                 "request.deceived",
                 "high",
-                "触发瓮城诱饵，已返回伪造响应并锁定来源",
+                "触发诱饵路径，已返回伪造响应并锁定来源",
                 request,
                 action="deceive",
                 details={
@@ -192,7 +192,7 @@ class DefenseEngine:
                 ban_created=ban_created,
             )
 
-        # 外墙内侧：声明式 WAF 规则；规则库来自本地核心规则和签名规则包。
+        # WAF 阶段：声明式规则；规则库来自本地核心规则和签名规则包。
         matches = self.rules.match(request)
         if matches:
             points = sum(match.score for match in matches)

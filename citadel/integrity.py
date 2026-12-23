@@ -136,7 +136,7 @@ class IntegrityMonitor:
             return {
                 "status": "disabled",
                 "checked_at": iso_time(stamp),
-                "summary": "内墙完整性监控已关闭",
+                "summary": "文件完整性监控已关闭",
                 "files": 0,
                 "watch_paths": self._watch_paths_display(),
                 "added": [],
@@ -167,10 +167,10 @@ class IntegrityMonitor:
             "status": "changed" if changed else "clean",
             "checked_at": iso_time(stamp),
             "summary": (
-                "检测到内墙文件变化：新增 %d、删除 %d、修改 %d"
+                "检测到文件完整性变化：新增 %d、删除 %d、修改 %d"
                 % (len(added), len(removed), len(modified))
                 if changed
-                else "内墙完整：%d 个文件均与基线一致" % len(current)
+                else "文件完整性正常：%d 个文件均与基线一致" % len(current)
             ),
             "files": len(current),
             "watch_paths": self._watch_paths_display(),
@@ -187,7 +187,7 @@ class IntegrityMonitor:
                 severity="critical",
                 ip=None,
                 action="alert",
-                message="内墙告警：" + status["summary"],
+                message="文件完整性告警：" + status["summary"],
                 details={
                     "added": names["added"][:50],
                     "removed": names["removed"][:50],
@@ -201,7 +201,7 @@ class IntegrityMonitor:
         if not self.config.enabled:
             return {
                 "status": "disabled",
-                "summary": "内墙完整性监控已关闭",
+                "summary": "文件完整性监控已关闭",
                 "files": 0,
                 "watch_paths": self._watch_paths_display(),
             }

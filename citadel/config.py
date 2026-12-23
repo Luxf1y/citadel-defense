@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -17,6 +19,7 @@ class GatewayConfig:
     upstream: Optional[str] = None
     demo_site: Optional[Path] = None
     trust_client_ip_header: bool = False
+    trusted_proxies: List[str] = field(default_factory=list)
     max_body_bytes: int = 65536
 
 
@@ -24,6 +27,7 @@ class GatewayConfig:
 class ControlConfig:
     host: str = "127.0.0.1"
     port: int = 8787
+    allow_remote: bool = False
 
 
 @dataclass
@@ -138,9 +142,10 @@ class Config:
         gateway = GatewayConfig(
             host=str(gateway_raw.get("host", "127.0.0.1")),
             port=int(gateway_raw.get("port", 8080)),
-            upstream=gateway_raw.get("upstream"),
+            upstream=gateway_raw.get("upstream") or None,
             demo_site=demo_site,
             trust_client_ip_header=bool(gateway_raw.get("trust_client_ip_header", False)),
+            trusted_proxies=[str(x) for x in gateway_raw.get("trusted_proxies", [])],
             max_body_bytes=int(gateway_raw.get("max_body_bytes", 65536)),
         )
         if gateway.upstream:
@@ -152,9 +157,13 @@ class Config:
         control = ControlConfig(
             host=str(control_raw.get("host", "127.0.0.1")),
             port=int(control_raw.get("port", 8787)),
+            allow_remote=bool(control_raw.get("allow_remote", False)),
         )
-        if not is_loopback_host(control.host):
-            raise ValueError("control.host must remain loopback; use an SSH tunnel for remote access")
+        _validate_cidrs(gateway.trusted_proxies)
+        if not is_loopback_host(control.host) and not (control.allow_remote and mode == "production"):
+            raise ValueError(
+                "control.host must remain loopback unless control.allow_remote=true in production mode"
+            )
 
         prot_raw = dict(raw.get("protection") or {})
         protection = ProtectionConfig(
@@ -265,9 +274,25 @@ def load_config(path: Path) -> Config:
         raise ValueError("cannot load config %s: %s" % (path, exc)) from exc
     if not isinstance(raw, dict):
         raise ValueError("config root must be a JSON object")
-    return Config.from_mapping(raw, path.parent)
+    return Config.from_mapping(_expand_env(raw), path.parent)
+
+
+_ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+def _expand_env(value: Any) -> Any:
+    """Small ${VAR} / ${VAR:-default} expansion for deployment-friendly configs."""
+    if isinstance(value, dict):
+        return {key: _expand_env(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_expand_env(item) for item in value]
+    if isinstance(value, str):
+        def replace(match: "re.Match[str]") -> str:
+            return os.environ.get(match.group(1), match.group(2) or "")
+
+        return _ENV_PATTERN.sub(replace, value)
+    return value
 
 
 def default_config_path() -> Path:
     return Path(__file__).resolve().parent.parent / "config.demo.json"
-

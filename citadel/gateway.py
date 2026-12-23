@@ -42,6 +42,10 @@ class GatewayServer(ThreadingHTTPServer):
 
     def __init__(self, service: Citadel):
         self.service = service
+        self.trusted_proxies = [
+            ipaddress.ip_network(value, strict=False)
+            for value in service.config.gateway.trusted_proxies
+        ]
         super().__init__((service.config.gateway.host, service.config.gateway.port), GatewayHandler)
 
 
@@ -96,6 +100,27 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     return _normalise_address(supplied)
                 except ValueError:
                     return peer
+        if self.server.trusted_proxies and peer not in {"", "unknown"}:
+            try:
+                peer_address = ipaddress.ip_address(peer)
+            except ValueError:
+                return peer
+            if any(peer_address in network for network in self.server.trusted_proxies):
+                candidates: List[str] = []
+                for raw in self.headers.get("X-Forwarded-For", "").split(","):
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        candidates.append(_normalise_address(raw))
+                    except ValueError:
+                        continue
+                if candidates:
+                    for candidate in reversed(candidates):
+                        address = ipaddress.ip_address(candidate)
+                        if not any(address in network for network in self.server.trusted_proxies):
+                            return candidate
+                    return candidates[0]
         return peer
 
     def _read_body(self) -> Tuple[Optional[bytes], Optional[str]]:
@@ -156,7 +181,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if decision.action == "block":
             self._respond(
                 decision.status,
-                json.dumps({"error": "forbidden", "message": "请求已被城防拦截"}).encode("utf-8"),
+                json.dumps({"error": "forbidden", "message": "请求已被安全网关拦截"}).encode("utf-8"),
                 "application/json; charset=utf-8",
                 headers=base_headers,
                 service=service,
@@ -170,7 +195,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 json.dumps(
                     {
                         "error": "too_many_requests",
-                        "message": "护城河限流，请稍后再试",
+                        "message": "请求过于频繁，请稍后再试",
                         "retry_after": max(1, decision.retry_after),
                     }
                 ).encode("utf-8"),

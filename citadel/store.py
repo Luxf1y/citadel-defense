@@ -51,7 +51,63 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    last_seen REAL NOT NULL,
+    severity TEXT NOT NULL,
+    type TEXT NOT NULL,
+    layer TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    ip TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    assignee TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    occurrences INTEGER NOT NULL DEFAULT 1,
+    event_id INTEGER,
+    fingerprint TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status, last_seen);
+CREATE INDEX IF NOT EXISTS idx_alerts_fingerprint ON alerts(fingerprint, last_seen);
+CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts(severity);
+
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    prefix TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    role TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    last_used_at REAL,
+    revoked_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS allowlist_entries (
+    network TEXT PRIMARY KEY,
+    note TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
 """
+
+ALERTABLE_TYPES = {
+    "ban.auto",
+    "request.blocked",
+    "request.deceived",
+    "integrity.changed",
+    "feed.rejected",
+    "system.enforcement_error",
+    "beacon.failed",
+    "upstream.error",
+}
+
+
+def _should_alert(kind: str, severity: str) -> bool:
+    if severity not in {"high", "critical"}:
+        return False
+    return kind in ALERTABLE_TYPES or kind.startswith("ingest.")
 
 
 class Store:
@@ -73,6 +129,11 @@ class Store:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def ping(self) -> bool:
+        with self._lock:
+            self._conn.execute("SELECT 1").fetchone()
+        return True
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -103,7 +164,68 @@ class Store:
                 "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
                 (stamp, layer, type, severity, ip, action, message, payload),
             )
-            return int(cur.lastrowid)
+            event_id = int(cur.lastrowid)
+            if _should_alert(type, severity):
+                self._upsert_alert_from_event(
+                    self._conn, event_id, stamp, layer, type, severity, message, ip, details or {}
+                )
+            return event_id
+
+    def _upsert_alert_from_event(
+        self,
+        conn: sqlite3.Connection,
+        event_id: int,
+        stamp: float,
+        layer: str,
+        kind: str,
+        severity: str,
+        message: str,
+        ip: Optional[str],
+        details: Dict[str, Any],
+    ) -> None:
+        """Group open alerts by type+IP in a 30-minute window to avoid alert floods."""
+        fingerprint = "%s|%s" % (kind, ip or "global")
+        rank = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+        row = conn.execute(
+            "SELECT * FROM alerts WHERE fingerprint = ? AND status IN ('open','acknowledged') "
+            "AND last_seen >= ? ORDER BY id DESC LIMIT 1",
+            (fingerprint, stamp - 1800),
+        ).fetchone()
+        if row is not None:
+            new_severity = severity if rank.get(severity, 0) > rank.get(row["severity"], 0) else row["severity"]
+            conn.execute(
+                "UPDATE alerts SET updated_at=?, last_seen=?, severity=?, title=?, description=?, "
+                "layer=?, occurrences=occurrences+1, event_id=? WHERE id=?",
+                (
+                    stamp,
+                    stamp,
+                    new_severity,
+                    message,
+                    json.dumps(details, ensure_ascii=False)[:1200],
+                    layer,
+                    event_id,
+                    row["id"],
+                ),
+            )
+            return
+        conn.execute(
+            "INSERT INTO alerts(created_at, updated_at, last_seen, severity, type, layer, title, description, "
+            "ip, status, assignee, note, occurrences, event_id, fingerprint) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, '', 1, ?, ?)",
+            (
+                stamp,
+                stamp,
+                stamp,
+                severity,
+                kind,
+                layer,
+                message,
+                json.dumps(details, ensure_ascii=False)[:1200],
+                ip,
+                event_id,
+                fingerprint,
+            ),
+        )
 
     @staticmethod
     def _event(row: sqlite3.Row) -> Dict[str, Any]:
@@ -208,6 +330,33 @@ class Store:
         first = start // 60
         return [counts.get(first + i, 0) for i in range(minutes)]
 
+    def minute_breakdown(self, now: float, minutes: int = 60) -> List[Dict[str, Any]]:
+        """Request / blocked buckets, oldest first, for the operations chart."""
+        minutes = max(1, min(int(minutes), 180))
+        start_bucket = int(now // 60) - (minutes - 1)
+        start = start_bucket * 60
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT CAST(ts / 60 AS INTEGER) AS minute, COUNT(*) AS requests, "
+                "SUM(CASE WHEN type IN ('request.blocked','request.throttled','request.deceived') "
+                "THEN 1 ELSE 0 END) AS blocked "
+                "FROM events WHERE ts >= ? AND type LIKE 'request.%' GROUP BY minute",
+                (start,),
+            ).fetchall()
+        values = {
+            int(row["minute"]): {"requests": int(row["requests"]), "blocked": int(row["blocked"] or 0)}
+            for row in rows
+        }
+        return [
+            {
+                "ts": (start_bucket + offset) * 60,
+                "time": iso_time((start_bucket + offset) * 60),
+                "requests": values.get(start_bucket + offset, {}).get("requests", 0),
+                "blocked": values.get(start_bucket + offset, {}).get("blocked", 0),
+            }
+            for offset in range(minutes)
+        ]
+
     def recent_attackers(self, since: float, limit: int = 5) -> List[Dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -228,6 +377,195 @@ class Store:
             }
             for row in rows
         ]
+
+    # ------------------------------------------------------------------ alerts
+    @staticmethod
+    def _alert(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "last_seen": row["last_seen"],
+            "created_time": iso_time(row["created_at"]),
+            "last_seen_time": iso_time(row["last_seen"]),
+            "severity": row["severity"],
+            "type": row["type"],
+            "layer": row["layer"],
+            "title": row["title"],
+            "description": row["description"],
+            "ip": row["ip"],
+            "status": row["status"],
+            "assignee": row["assignee"],
+            "note": row["note"],
+            "occurrences": int(row["occurrences"]),
+            "event_id": row["event_id"],
+        }
+
+    def list_alerts(
+        self,
+        status: Optional[str] = None,
+        severity: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        args: List[Any] = []
+        if status:
+            clauses.append("status = ?")
+            args.append(status)
+        if severity:
+            clauses.append("severity = ?")
+            args.append(severity)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        args.append(max(1, min(int(limit), 500)))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM alerts%s ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'acknowledged' THEN 1 "
+                "ELSE 2 END, last_seen DESC LIMIT ?" % where,
+                args,
+            ).fetchall()
+        return [self._alert(row) for row in rows]
+
+    def get_alert(self, alert_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM alerts WHERE id = ?", (int(alert_id),)).fetchone()
+        return self._alert(row) if row else None
+
+    def update_alert(
+        self,
+        alert_id: int,
+        *,
+        status: Optional[str] = None,
+        assignee: Optional[str] = None,
+        note: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        stamp = utc_now() if now is None else now
+        sets = ["updated_at = ?"]
+        args: List[Any] = [stamp]
+        if status is not None:
+            sets.append("status = ?")
+            args.append(status)
+        if assignee is not None:
+            sets.append("assignee = ?")
+            args.append(assignee or None)
+        if note is not None:
+            sets.append("note = ?")
+            args.append(note)
+        args.append(int(alert_id))
+        with self._lock, self._conn:
+            cur = self._conn.execute("UPDATE alerts SET %s WHERE id = ?" % ", ".join(sets), args)
+            if cur.rowcount == 0:
+                return None
+        return self.get_alert(alert_id)
+
+    def alert_summary(self) -> Dict[str, Any]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS n FROM alerts GROUP BY status"
+            ).fetchall()
+            sev_rows = self._conn.execute(
+                "SELECT severity, COUNT(*) AS n FROM alerts WHERE status IN ('open','acknowledged') "
+                "GROUP BY severity"
+            ).fetchall()
+        by_status = {"open": 0, "acknowledged": 0, "resolved": 0}
+        for row in rows:
+            by_status[row["status"]] = int(row["n"])
+        by_severity = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+        for row in sev_rows:
+            by_severity[row["severity"]] = int(row["n"])
+        return {"by_status": by_status, "by_severity": by_severity, "active": by_status["open"] + by_status["acknowledged"]}
+
+    # -------------------------------------------------------------- API tokens
+    @staticmethod
+    def _token(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "prefix": row["prefix"],
+            "role": row["role"],
+            "created_at": row["created_at"],
+            "created_time": iso_time(row["created_at"]),
+            "last_used_at": row["last_used_at"],
+            "last_used_time": iso_time(row["last_used_at"]) if row["last_used_at"] else None,
+            "revoked_at": row["revoked_at"],
+            "active": row["revoked_at"] is None,
+        }
+
+    def create_api_token(self, name: str, prefix: str, token_hash: str, role: str, now: float) -> Dict[str, Any]:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO api_tokens(name, prefix, token_hash, role, created_at) VALUES(?, ?, ?, ?, ?)",
+                (name, prefix, token_hash, role, now),
+            )
+        token = self.get_api_token_by_id(int(cur.lastrowid))
+        assert token is not None
+        return token
+
+    def list_api_tokens(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM api_tokens ORDER BY id DESC LIMIT 200").fetchall()
+        return [self._token(row) for row in rows]
+
+    def get_api_token_by_id(self, token_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM api_tokens WHERE id = ?", (int(token_id),)).fetchone()
+        return self._token(row) if row else None
+
+    def get_api_token_by_hash(self, token_hash: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM api_tokens WHERE token_hash = ?", (token_hash,)
+            ).fetchone()
+        if row is None:
+            return None
+        value = self._token(row)
+        value["token_hash"] = row["token_hash"]
+        return value
+
+    def touch_api_token(self, token_id: int, now: float) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (now, int(token_id))
+            )
+
+    def revoke_api_token(self, token_id: int, now: float) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+                (now, int(token_id)),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_api_token_by_id(token_id)
+
+    # --------------------------------------------------------------- allowlist
+    def list_allowlist_entries(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM allowlist_entries ORDER BY created_at DESC"
+            ).fetchall()
+        return [
+            {
+                "network": row["network"],
+                "note": row["note"],
+                "created_at": row["created_at"],
+                "created_time": iso_time(row["created_at"]),
+            }
+            for row in rows
+        ]
+
+    def add_allowlist_entry(self, network: str, note: str, now: float) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO allowlist_entries(network, note, created_at) VALUES(?, ?, ?)",
+                (network, note, now),
+            )
+        return cur.rowcount > 0
+
+    def remove_allowlist_entry(self, network: str) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM allowlist_entries WHERE network = ?", (network,))
+        return cur.rowcount > 0
 
     def get_meta(self, key: str, default: Any = None) -> Any:
         with self._lock:

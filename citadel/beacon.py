@@ -58,7 +58,7 @@ class BeaconNotifier:
                 layer="beacon",
                 type="beacon.failed",
                 severity="low",
-                message="烽火台 Webhook 投递失败",
+                message="Webhook 投递失败",
                 action="alert",
                 details={"error": str(exc)[:200], "pending": len(pending)},
                 ts=stamp,

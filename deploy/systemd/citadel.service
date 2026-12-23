@@ -1,0 +1,29 @@
+[Unit]
+Description=Citadel Security Operations Gateway
+Documentation=https://github.com/Luxf1y/citadel-defense
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=citadel
+Group=citadel
+WorkingDirectory=/opt/citadel
+ExecStart=/opt/citadel/.venv/bin/python -m citadel serve --config /etc/citadel/config.json
+Restart=on-failure
+RestartSec=5s
+StateDirectory=citadel
+ReadWritePaths=/var/lib/citadel
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+LockPersonality=true
+RestrictSUIDSGID=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

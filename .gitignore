@@ -10,5 +10,6 @@ __pycache__/
 .cache/
 .DS_Store
 .citadel-data/
+backups/
 dist/
 *.egg-info/

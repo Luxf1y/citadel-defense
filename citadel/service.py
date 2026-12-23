@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import ipaddress
+import hashlib
+import hmac
 import json
 import os
+import re
 import secrets
 import time
 from pathlib import Path
@@ -23,6 +26,9 @@ from .store import Store
 from .util import SEVERITY_ORDER, iso_time
 
 
+API_ROLES = {"admin", "analyst", "viewer", "ingest"}
+
+
 class Citadel:
     """Application service shared by gateway, control server, scheduler and CLI."""
 
@@ -37,6 +43,13 @@ class Citadel:
         self.started_at = clock()
         self.store = Store(config.db_path)
         self.policy = BanPolicy(config.protection, demo=config.demo)
+        self._config_allowlist = []
+        for value in config.protection.allowlist:
+            try:
+                self._config_allowlist.append(str(ipaddress.ip_network(value, strict=False)))
+            except ValueError:
+                continue
+        self._refresh_policy_allowlist()
         self.risk = RiskTracker(config.protection.score_window_seconds, clock=clock)
         self.limiter = TokenBucketLimiter(
             config.protection.rate_capacity, config.protection.rate_refill_per_second, clock=clock
@@ -73,6 +86,275 @@ class Citadel:
             "mode": self.enforcer.mode,
             "applied": 0,
             "detail": "",
+        }
+
+    def _refresh_policy_allowlist(self) -> None:
+        networks = list(self._config_allowlist)
+        networks.extend(entry["network"] for entry in self.store.list_allowlist_entries())
+        parsed = []
+        for value in networks:
+            try:
+                parsed.append(ipaddress.ip_network(value, strict=False))
+            except ValueError:
+                continue
+        self.policy.allowlist = parsed
+
+    # ------------------------------------------------------------ auth / tokens
+    def authenticate_token(self, raw: str) -> Optional[Dict[str, Any]]:
+        if not raw or len(raw) > 256:
+            return None
+        if hmac.compare_digest(raw, self.token):
+            return {
+                "kind": "bootstrap_admin",
+                "id": None,
+                "name": "bootstrap-admin",
+                "role": "admin",
+                "prefix": "bootstrap",
+            }
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        record = self.store.get_api_token_by_hash(digest)
+        if record is None or record.get("revoked_at") is not None:
+            return None
+        self.store.touch_api_token(record["id"], self.clock())
+        return {
+            "kind": "api_token",
+            "id": record["id"],
+            "name": record["name"],
+            "role": record["role"],
+            "prefix": record["prefix"],
+        }
+
+    def list_api_tokens(self) -> List[Dict[str, Any]]:
+        return self.store.list_api_tokens()
+
+    def create_api_token(self, name: str, role: str) -> Dict[str, Any]:
+        clean_name = str(name or "").strip()
+        if not 2 <= len(clean_name) <= 64:
+            raise ValueError("令牌名称长度需在 2–64 个字符之间")
+        if role not in API_ROLES:
+            raise ValueError("role 必须是 admin、analyst、viewer 或 ingest")
+        now = self.clock()
+        raw = "ct_%s_%s" % (role[:3], secrets.token_urlsafe(32))
+        prefix = raw[:12]
+        token_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        record = self.store.create_api_token(clean_name, prefix, token_hash, role, now)
+        self._log(
+            "keep",
+            "token.created",
+            "medium",
+            "创建 API 令牌：%s（%s）" % (clean_name, role),
+            action="token.create",
+            details={"token_id": record["id"], "role": role, "prefix": prefix},
+            ts=now,
+        )
+        return {"token": raw, "record": record}
+
+    def revoke_api_token(self, token_id: int) -> Dict[str, Any]:
+        now = self.clock()
+        record = self.store.revoke_api_token(int(token_id), now)
+        if record is None:
+            raise ValueError("令牌不存在或已吊销")
+        self._log(
+            "keep",
+            "token.revoked",
+            "medium",
+            "吊销 API 令牌：%s" % record["name"],
+            action="token.revoke",
+            details={"token_id": record["id"], "role": record["role"], "prefix": record["prefix"]},
+            ts=now,
+        )
+        return record
+
+    # --------------------------------------------------------------- allowlist
+    def list_allowlist(self) -> List[Dict[str, Any]]:
+        dynamic = self.store.list_allowlist_entries()
+        dynamic_by_network = {item["network"]: item for item in dynamic}
+        result: List[Dict[str, Any]] = []
+        seen = set()
+        for network in self._config_allowlist:
+            if network in seen:
+                continue
+            seen.add(network)
+            extra = dynamic_by_network.get(network, {})
+            result.append(
+                {
+                    "network": network,
+                    "note": extra.get("note") or "配置文件中的静态白名单",
+                    "source": "config",
+                    "created_at": extra.get("created_at"),
+                    "created_time": extra.get("created_time"),
+                    "removable": False,
+                }
+            )
+        for item in dynamic:
+            if item["network"] in seen:
+                continue
+            seen.add(item["network"])
+            result.append(
+                {
+                    "network": item["network"],
+                    "note": item["note"],
+                    "source": "dashboard",
+                    "created_at": item["created_at"],
+                    "created_time": item["created_time"],
+                    "removable": True,
+                }
+            )
+        return result
+
+    def add_allowlist(self, network: str, note: str = "") -> Dict[str, Any]:
+        try:
+            parsed = ipaddress.ip_network(str(network).strip(), strict=False)
+        except ValueError as exc:
+            raise ValueError("不是合法的 IP 或 CIDR 网段") from exc
+        if parsed.prefixlen == 0:
+            raise ValueError("不允许把 0.0.0.0/0 或 ::/0 加入白名单")
+        canonical = str(parsed)
+        if any(item["network"] == canonical for item in self.list_allowlist()):
+            raise ValueError("该网段已在白名单中")
+        now = self.clock()
+        clean_note = (note or "").strip()[:200]
+        self.store.add_allowlist_entry(canonical, clean_note, now)
+        self._refresh_policy_allowlist()
+        revoked = []
+        for ban in self.store.active_bans(now=now):
+            try:
+                address = ipaddress.ip_address(ban["ip"])
+            except ValueError:
+                continue
+            if address in parsed and self.store.revoke_ban(ban["ip"], "allowlist_added", now=now):
+                revoked.append(ban["ip"])
+        self._log(
+            "keep",
+            "allowlist.added",
+            "medium",
+            "新增白名单：%s" % canonical,
+            action="allowlist.add",
+            details={"network": canonical, "note": clean_note, "revoked_bans": revoked},
+            ts=now,
+        )
+        if revoked:
+            self.sync_enforcement()
+        return {"network": canonical, "note": clean_note, "revoked_bans": revoked}
+
+    def remove_allowlist(self, network: str) -> bool:
+        try:
+            canonical = str(ipaddress.ip_network(str(network).strip(), strict=False))
+        except ValueError as exc:
+            raise ValueError("不是合法的 IP 或 CIDR 网段") from exc
+        if canonical in self._config_allowlist:
+            raise ValueError("静态配置中的白名单不能从控制台移除")
+        removed = self.store.remove_allowlist_entry(canonical)
+        if not removed:
+            raise ValueError("白名单条目不存在")
+        self._refresh_policy_allowlist()
+        self._log(
+            "keep",
+            "allowlist.removed",
+            "medium",
+            "移除白名单：%s" % canonical,
+            action="allowlist.remove",
+            details={"network": canonical},
+            ts=self.clock(),
+        )
+        return True
+
+    # ------------------------------------------------------------------ alerts
+    def list_alerts(
+        self, status: Optional[str] = None, severity: Optional[str] = None, limit: int = 200
+    ) -> List[Dict[str, Any]]:
+        return self.store.list_alerts(status=status, severity=severity, limit=limit)
+
+    def update_alert(
+        self,
+        alert_id: int,
+        *,
+        status: Optional[str] = None,
+        assignee: Optional[str] = None,
+        note: Optional[str] = None,
+        actor: str = "console",
+    ) -> Optional[Dict[str, Any]]:
+        if status is not None and status not in {"open", "acknowledged", "resolved"}:
+            raise ValueError("alert status 必须是 open、acknowledged 或 resolved")
+        current = self.store.get_alert(int(alert_id))
+        if current is None:
+            return None
+        if assignee is not None:
+            assignee = assignee.strip()[:80] or None
+        if note is not None:
+            note = note.strip()[:1000]
+        now = self.clock()
+        updated = self.store.update_alert(
+            int(alert_id), status=status, assignee=assignee, note=note, now=now
+        )
+        if updated is not None:
+            self._log(
+                "keep",
+                "alert.updated",
+                "info",
+                "告警 #%d 更新为 %s" % (updated["id"], updated["status"]),
+                ip=updated.get("ip"),
+                action="alert.update",
+                details={"alert_id": updated["id"], "status": updated["status"], "actor": actor},
+                ts=now,
+            )
+        return updated
+
+    # ------------------------------------------------------------------ ingest
+    def ingest_events(
+        self, source: str, events: List[Dict[str, Any]], actor: str = "api"
+    ) -> Dict[str, Any]:
+        clean_source = str(source or "").strip()
+        if not clean_source:
+            raise ValueError("source 不能为空")
+        clean_source = clean_source[:80]
+        if not isinstance(events, list) or not 1 <= len(events) <= 100:
+            raise ValueError("events 必须是 1–100 条对象的数组")
+        normalized = []
+        for raw in events:
+            if not isinstance(raw, dict):
+                raise ValueError("每条事件必须是对象")
+            severity = str(raw.get("severity", "info")).lower()
+            if severity not in SEVERITY_ORDER:
+                raise ValueError("非法 severity：%s" % severity)
+            kind = str(raw.get("type") or "external.event").strip().lower()
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,79}", kind):
+                raise ValueError("非法事件 type：%s" % kind[:20])
+            full_type = kind if kind.startswith("ingest.") else "ingest." + kind
+            message = str(raw.get("message") or "外部安全事件")[:500]
+            ip: Optional[str] = None
+            if raw.get("ip"):
+                try:
+                    ip = str(ipaddress.ip_address(str(raw["ip"]).strip()))
+                except ValueError as exc:
+                    raise ValueError("非法 IP：%s" % str(raw.get("ip"))[:40]) from exc
+            details = raw.get("details") or {}
+            if not isinstance(details, dict) or len(json.dumps(details, ensure_ascii=False)) > 8192:
+                raise ValueError("details 必须是小于 8KB 的 JSON 对象")
+            normalized.append((full_type, severity, message, ip, details))
+        now = self.clock()
+        ids = []
+        for full_type, severity, message, ip, details in normalized:
+            enriched = dict(details)
+            enriched["source"] = clean_source
+            enriched["ingest_actor"] = actor
+            ids.append(
+                self.store.add_event(
+                    layer="ingest",
+                    type=full_type,
+                    severity=severity,
+                    message=message,
+                    ip=ip,
+                    action="ingest",
+                    details=enriched,
+                    ts=now,
+                )
+            )
+        return {
+            "ok": True,
+            "source": clean_source,
+            "accepted": len(ids),
+            "event_ids": ids,
         }
 
     def _load_active_rules(self) -> RuleSet:
@@ -125,7 +407,7 @@ class Citadel:
             layer="keep",
             type="system.started",
             severity="info",
-            message="城防启动 · %s · v%s" % (self.config.mode, __version__),
+            message="Citadel 启动 · %s · v%s" % (self.config.mode, __version__),
             action="start",
             details={
                 "mode": self.config.mode,
@@ -481,22 +763,21 @@ class Citadel:
         auto_bans = self.store.count_events(since, types=["ban.auto"])
         integrity_state = integrity.get("status", "pending")
         integrity_map = {
-            "clean": ("在岗", "文件完整"),
-            "baseline": ("在岗", "基线已建立"),
+            "clean": ("正常", "文件完整"),
+            "baseline": ("正常", "基线已建立"),
             "changed": ("告警", "发现篡改"),
             "not_configured": ("待配置", "未设置监控目录"),
             "disabled": ("关闭", "监控已停用"),
             "pending": ("待检", "等待检查"),
-            "disabled ": ("关闭", ""),
         }
         integ_status, integ_label = integrity_map.get(integrity_state, ("观察", str(integrity_state)))
-        feed_status = "在岗" if last_feed else ("待同步" if self.config.feeds.enabled else "关闭")
+        feed_status = "正常" if last_feed else ("待同步" if self.config.feeds.enabled else "关闭")
         return [
             {
                 "id": "outer_wall",
-                "name": "外墙",
-                "tagline": "封禁名册 · WAF 拦截",
-                "status": "在岗",
+                "name": "边界防护",
+                "tagline": "封禁名单 + WAF",
+                "status": "运行中",
                 "tone": "ok",
                 "metric": "%d 次拦截" % blocked,
                 "detail": "%d 个 IP 正在封禁 · %s" % (enforcement["active_bans"], enforcement["label"]),
@@ -504,9 +785,9 @@ class Citadel:
             },
             {
                 "id": "moat",
-                "name": "护城河",
-                "tagline": "令牌桶限流 · 拖延",
-                "status": "在岗",
+                "name": "速率限制",
+                "tagline": "令牌桶 + 延迟响应",
+                "status": "运行中",
                 "tone": "ok",
                 "metric": "%d 次限流" % throttled,
                 "detail": "容量 %d，每秒回补 %.2f；命中后累积风险分" % (prot.rate_capacity, prot.rate_refill_per_second),
@@ -514,9 +795,9 @@ class Citadel:
             },
             {
                 "id": "barbican",
-                "name": "瓮城",
-                "tagline": "诱饵入口 · 伪造响应",
-                "status": "布防" if prot.honeypot_paths else "空置",
+                "name": "诱饵检测",
+                "tagline": "蜜罐路径 + 误导响应",
+                "status": "已启用" if prot.honeypot_paths else "未配置",
                 "tone": "ok" if prot.honeypot_paths else "warn",
                 "metric": "%d 次诱捕" % deceived,
                 "detail": "%d 个诱饵入口，触碰即记 100 风险分并自动封禁" % len(prot.honeypot_paths),
@@ -524,8 +805,8 @@ class Citadel:
             },
             {
                 "id": "inner_wall",
-                "name": "内墙",
-                "tagline": "文件完整性 · 篡改告警",
+                "name": "文件完整性",
+                "tagline": "SHA-256 基线 + 变更告警",
                 "status": integ_status,
                 "tone": "alert" if integrity_state in {"changed"} else ("ok" if integrity_state in {"clean", "baseline"} else "warn"),
                 "metric": "%d 个文件受保护" % int(integrity.get("files", 0) or 0),
@@ -534,9 +815,9 @@ class Citadel:
             },
             {
                 "id": "beacon",
-                "name": "烽火台",
-                "tagline": "实时告警 · Webhook 联动",
-                "status": "接通" if self.config.beacon.webhook_url else "站内警戒",
+                "name": "告警通知",
+                "tagline": "告警队列 + Webhook",
+                "status": "已接通" if self.config.beacon.webhook_url else "仅控制台",
                 "tone": "ok",
                 "metric": "%d 条高危事件" % high_events,
                 "detail": "Webhook 已配置" if self.config.beacon.webhook_url else "使用控制台事件流；按需配置 Webhook",
@@ -544,8 +825,8 @@ class Citadel:
             },
             {
                 "id": "keep",
-                "name": "帅帐",
-                "tagline": "验签情报 · 自动更新规则",
+                "name": "策略与情报",
+                "tagline": "签名情报 + 自动规则更新",
                 "status": feed_status,
                 "tone": "ok" if last_feed else "warn",
                 "metric": "%d 条规则" % len(self.rules.rules),
@@ -568,19 +849,22 @@ class Citadel:
         auto_bans_24h = self.store.count_events(since, types=["ban.auto"])
         recent_high = self.store.count_events(stamp - 300, severity_at_least="high")
         if recent_high >= 4:
-            threat = {"level": "alert", "label": "临战", "detail": "近 5 分钟出现 %d 条高危事件" % recent_high}
+            threat = {"level": "alert", "label": "高风险", "detail": "近 5 分钟出现 %d 条高危事件" % recent_high}
         elif recent_high >= 1:
-            threat = {"level": "guarded", "label": "戒备", "detail": "近 5 分钟出现 %d 条高危事件" % recent_high}
+            threat = {"level": "guarded", "label": "需关注", "detail": "近 5 分钟出现 %d 条高危事件" % recent_high}
         else:
-            threat = {"level": "calm", "label": "海晏", "detail": "近 5 分钟无高危事件"}
+            threat = {"level": "calm", "label": "正常", "detail": "近 5 分钟无高危事件"}
+        alert_summary = self.store.alert_summary()
+        tokens = self.store.list_api_tokens()
         return {
-            "name": "城防 Citadel",
+            "name": "Citadel Security Operations",
             "version": __version__,
             "now": iso_time(stamp),
             "started_at": iso_time(self.started_at),
             "mode": self.config.mode,
             "demo": self.config.demo,
             "threat": threat,
+            "alerts": alert_summary,
             "stats": {
                 "requests_24h": requests_24h,
                 "blocked_24h": blocked_24h,
@@ -589,9 +873,12 @@ class Citadel:
                 "auto_bans_24h": auto_bans_24h,
                 "active_bans": len(active_bans),
                 "risk_sources": self.risk.active_count(now=stamp),
+                "open_alerts": alert_summary["by_status"]["open"],
+                "acknowledged_alerts": alert_summary["by_status"]["acknowledged"],
             },
             "risk": {"active_sources": self.risk.active_count(now=stamp), "top": self.risk.top(now=stamp, limit=8)},
             "timeline": self.store.minute_series(stamp, minutes=20),
+            "traffic_series": self.store.minute_breakdown(stamp, minutes=60),
             "top_attackers": self.store.recent_attackers(since, limit=5),
             "layers": self._layer_cards(stamp, since, integrity, last_feed),
             "feed": {
@@ -609,6 +896,7 @@ class Citadel:
                 "protected": self.config.gateway.upstream or (str(self.config.gateway.demo_site) if self.config.gateway.demo_site else ""),
             },
             "beacon": {"enabled": bool(self.config.beacon.webhook_url)},
+            "tokens": {"active": len([item for item in tokens if item["active"]]), "total": len(tokens)},
             "token_configured": True,
         }
 
@@ -630,6 +918,66 @@ class Citadel:
 
     def list_bans(self, active_only: bool = False) -> List[Dict[str, Any]]:
         return self.store.list_bans(active_only=active_only, now=self.clock(), limit=500)
+
+    def health_status(self) -> Dict[str, Any]:
+        now = self.clock()
+        try:
+            self.store.ping()
+            database = "ok"
+        except Exception:
+            database = "error"
+        feed = self.store.last_feed()
+        alert_summary = self.store.alert_summary()
+        return {
+            "ok": database == "ok",
+            "name": "citadel-control",
+            "version": __version__,
+            "mode": self.config.mode,
+            "uptime_seconds": int(now - self.started_at),
+            "checks": {
+                "database": database,
+                "enforcement": self.enforcer.mode,
+                "feed": "ok" if feed else ("pending" if self.config.feeds.enabled else "disabled"),
+                "active_alerts": alert_summary["active"],
+            },
+        }
+
+    def metrics_text(self, now: Optional[float] = None) -> str:
+        stamp = self.clock() if now is None else now
+        since = stamp - 86400
+        stats_counts = {
+            "requests_24h": self.store.count_events(since, type_prefix="request."),
+            "blocked_24h": self.store.count_events(
+                since, types=["request.blocked", "request.throttled", "request.deceived"]
+            ),
+            "active_bans": len(self.store.active_bans(now=stamp)),
+            "risk_sources": self.risk.active_count(now=stamp),
+            "events_total": self.store.count_events(0, type_prefix=""),
+        }
+        alerts = self.store.alert_summary()
+        feed = self.store.last_feed()
+        integrity = self.integrity.status()
+        metrics = [
+            ("citadel_up", 1, "Whether the control plane is up"),
+            ("citadel_requests_24h", stats_counts["requests_24h"], "HTTP requests processed in the last 24h"),
+            ("citadel_blocked_24h", stats_counts["blocked_24h"], "Requests blocked, throttled or deceived in the last 24h"),
+            ("citadel_active_bans", stats_counts["active_bans"], "Active IP bans"),
+            ("citadel_risk_sources", stats_counts["risk_sources"], "Sources with active risk scores"),
+            ("citadel_events_total", stats_counts["events_total"], "Stored events"),
+            ("citadel_alerts_open", alerts["by_status"]["open"], "Open alerts"),
+            ("citadel_alerts_acknowledged", alerts["by_status"]["acknowledged"], "Acknowledged alerts"),
+            ("citadel_alerts_resolved", alerts["by_status"]["resolved"], "Resolved alerts"),
+            ("citadel_rules_total", len(self.rules.rules), "Active WAF rules"),
+            ("citadel_feed_version", feed["version"] if feed else 0, "Applied intelligence feed version"),
+            ("citadel_integrity_files", int(integrity.get("files", 0) or 0), "Files tracked by integrity baseline"),
+            ("citadel_integrity_changed", 1 if integrity.get("status") == "changed" else 0, "Integrity changes detected"),
+        ]
+        lines = []
+        for name, value, help_text in metrics:
+            lines.append("# HELP %s %s" % (name, help_text))
+            lines.append("# TYPE %s gauge" % name)
+            lines.append("%s %s" % (name, value))
+        return "\n".join(lines) + "\n"
 
     def export_evidence(self, ip: str) -> Dict[str, Any]:
         try:

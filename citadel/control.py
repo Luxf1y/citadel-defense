@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hmac
 import json
 import logging
 import mimetypes
@@ -16,6 +15,10 @@ from .simulator import Simulator
 
 LOGGER = logging.getLogger("citadel.control")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+READ_ROLES = {"admin", "analyst", "viewer"}
+OPERATOR_ROLES = {"admin", "analyst"}
+ADMIN_ROLES = {"admin"}
+INGEST_ROLES = {"admin", "ingest"}
 
 
 class ControlServer(ThreadingHTTPServer):
@@ -59,7 +62,14 @@ class ControlHandler(BaseHTTPRequestHandler):
         query = parse_qs(parsed.query, keep_blank_values=True)
 
         if method == "GET" and path == "/healthz":
-            self._json(200, {"ok": True, "name": "citadel-control"})
+            self._json(200, service.health_status())
+            return
+        if method == "GET" and path == "/readyz":
+            self._json(200, service.health_status())
+            return
+        if method == "GET" and path == "/metrics":
+            body = service.metrics_text().encode("utf-8")
+            self._respond(200, body, "text/plain; version=0.0.4; charset=utf-8", {"Cache-Control": "no-store"})
             return
         if method == "GET" and (path == "/" or path.startswith("/static/")):
             self._serve_static(path)
@@ -67,33 +77,86 @@ class ControlHandler(BaseHTTPRequestHandler):
         if not path.startswith("/api/"):
             self._json(404, {"error": "not_found"})
             return
-        if not self._authorized(service):
+
+        principal = self._authenticate(service)
+        if principal is None:
             self._json(
                 401,
-                {"error": "unauthorized", "message": "需要有效的控制台令牌"},
+                {"error": "unauthorized", "message": "需要有效的 API 或控制台令牌"},
                 {"WWW-Authenticate": 'Bearer realm="citadel-control"'},
             )
             return
+        if method == "GET" and path == "/api/auth/me":
+            self._json(200, {"principal": principal, "permissions": self._permissions(principal)})
+            return
+        if method == "GET":
+            self._route_get(path, query, service, principal)
+            return
+        if method == "POST":
+            self._route_post(path, service, principal)
+            return
+        self._json(405, {"error": "method_not_allowed"})
 
-        if method == "GET" and path == "/api/overview":
+    @staticmethod
+    def _permissions(principal: Dict[str, Any]) -> Dict[str, bool]:
+        role = principal.get("role")
+        return {
+            "read": role in READ_ROLES,
+            "operate": role in OPERATOR_ROLES,
+            "admin": role in ADMIN_ROLES,
+            "ingest": role in INGEST_ROLES,
+        }
+
+    def _route_get(self, path: str, query: Dict[str, Any], service: Citadel, principal: Dict[str, Any]) -> None:
+        if principal["role"] not in READ_ROLES:
+            self._json(403, {"error": "forbidden", "message": "当前令牌角色不能读取运营数据"})
+            return
+        if path == "/api/overview":
             self._json(200, service.overview())
             return
-        if method == "GET" and path == "/api/events":
-            limit = self._positive_int(query.get("limit", ["80"])[0], 80, 1, 500)
+        if path == "/api/events":
+            limit = self._positive_int(query.get("limit", ["200"])[0], 200, 1, 500)
             ip = query.get("ip", [None])[0] or None
             layer = query.get("layer", [None])[0] or None
             severity = query.get("min_severity", [None])[0] or None
             items = service.list_events(limit=limit, ip=ip, layer=layer, min_severity=severity)
             self._json(200, {"events": items, "count": len(items)})
             return
-        if method == "GET" and path == "/api/bans":
+        if path == "/api/alerts":
+            status = query.get("status", [None])[0] or None
+            severity = query.get("severity", [None])[0] or None
+            limit = self._positive_int(query.get("limit", ["200"])[0], 200, 1, 500)
+            self._json(
+                200,
+                {
+                    "alerts": service.list_alerts(status=status, severity=severity, limit=limit),
+                    "summary": service.store.alert_summary(),
+                },
+            )
+            return
+        if path == "/api/bans":
             active_only = query.get("active_only", ["0"])[0] in {"1", "true", "yes"}
             self._json(200, {"bans": service.list_bans(active_only=active_only)})
             return
-        if method == "GET" and path == "/api/feed":
+        if path == "/api/feed":
             self._json(200, service.feed_details())
             return
-        if method == "GET" and path == "/api/evidence":
+        if path == "/api/allowlist":
+            self._json(
+                200,
+                {
+                    "allowlist": service.list_allowlist(),
+                    "note": "allowlist 优先级高于封禁；来自配置文件的静态项不能在控制台移除。",
+                },
+            )
+            return
+        if path == "/api/tokens":
+            if principal["role"] not in ADMIN_ROLES:
+                self._json(403, {"error": "forbidden", "message": "只有管理员令牌可以管理 API 令牌"})
+                return
+            self._json(200, {"tokens": service.list_api_tokens()})
+            return
+        if path == "/api/evidence":
             ip = query.get("ip", [""])[0]
             try:
                 payload = service.export_evidence(ip)
@@ -102,23 +165,48 @@ class ControlHandler(BaseHTTPRequestHandler):
                 return
             self._json(200, payload)
             return
-        if method == "GET" and path == "/api/integrity":
+        if path == "/api/integrity":
             self._json(200, service.integrity.status())
             return
-        if method == "POST":
-            self._route_post(path, service)
-            return
-        self._json(405, {"error": "method_not_allowed"})
+        self._json(404, {"error": "not_found"})
 
-    def _route_post(self, path: str, service: Citadel) -> None:
-        if path == "/api/sync":
-            result = service.sync_feed(trigger="dashboard")
+    def _route_post(self, path: str, service: Citadel, principal: Dict[str, Any]) -> None:
+        role = principal["role"]
+        if path == "/api/ingest/events":
+            if role not in INGEST_ROLES:
+                self._json(403, {"error": "forbidden", "message": "当前令牌没有事件接入权限"})
+                return
+            body = self._read_json(max_bytes=131072)
+            if body is None:
+                return
+            try:
+                result = service.ingest_events(
+                    str(body.get("source", "")),
+                    body.get("events"),
+                    actor=principal["name"],
+                )
+            except ValueError as exc:
+                self._json(400, {"error": "bad_request", "message": str(exc)})
+                return
             self._json(200, result)
             return
+
+        if path == "/api/sync":
+            if role not in ADMIN_ROLES:
+                self._json(403, {"error": "forbidden", "message": "只有管理员可以同步情报"})
+                return
+            self._json(200, service.sync_feed(trigger="dashboard"))
+            return
         if path == "/api/integrity/check":
+            if role not in OPERATOR_ROLES:
+                self._json(403, {"error": "forbidden", "message": "当前令牌没有执行巡检的权限"})
+                return
             self._json(200, service.run_integrity_check())
             return
         if path == "/api/simulate":
+            if role not in OPERATOR_ROLES:
+                self._json(403, {"error": "forbidden", "message": "当前令牌没有演练权限"})
+                return
             if self.server.simulator is None or not service.config.demo:
                 self._json(403, {"error": "demo_only", "message": "演练接口只在 demo 模式开放"})
                 return
@@ -134,10 +222,94 @@ class ControlHandler(BaseHTTPRequestHandler):
                 return
             self._json(200, result)
             return
+        if path == "/api/alerts/update":
+            if role not in OPERATOR_ROLES:
+                self._json(403, {"error": "forbidden", "message": "当前令牌没有告警处置权限"})
+                return
+            body = self._read_json()
+            if body is None:
+                return
+            try:
+                alert_id = int(body.get("id"))
+                updated = service.update_alert(
+                    alert_id,
+                    status=body.get("status") if "status" in body else None,
+                    assignee=body.get("assignee") if "assignee" in body else None,
+                    note=body.get("note") if "note" in body else None,
+                    actor=principal["name"],
+                )
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"error": "bad_request", "message": str(exc)})
+                return
+            if updated is None:
+                self._json(404, {"error": "not_found", "message": "告警不存在"})
+                return
+            self._json(200, {"ok": True, "alert": updated})
+            return
+        if path == "/api/allowlist":
+            if role not in ADMIN_ROLES:
+                self._json(403, {"error": "forbidden", "message": "只有管理员可以修改白名单"})
+                return
+            body = self._read_json()
+            if body is None:
+                return
+            try:
+                result = service.add_allowlist(str(body.get("network", "")), str(body.get("note") or ""))
+            except ValueError as exc:
+                self._json(400, {"error": "bad_request", "message": str(exc)})
+                return
+            self._json(200, {"ok": True, **result})
+            return
+        if path == "/api/allowlist/remove":
+            if role not in ADMIN_ROLES:
+                self._json(403, {"error": "forbidden", "message": "只有管理员可以修改白名单"})
+                return
+            body = self._read_json()
+            if body is None:
+                return
+            try:
+                service.remove_allowlist(str(body.get("network", "")))
+            except ValueError as exc:
+                self._json(400, {"error": "bad_request", "message": str(exc)})
+                return
+            self._json(200, {"ok": True})
+            return
+        if path == "/api/tokens":
+            if role not in ADMIN_ROLES:
+                self._json(403, {"error": "forbidden", "message": "只有管理员可以创建 API 令牌"})
+                return
+            body = self._read_json()
+            if body is None:
+                return
+            try:
+                result = service.create_api_token(str(body.get("name", "")), str(body.get("role", "")))
+            except ValueError as exc:
+                self._json(400, {"error": "bad_request", "message": str(exc)})
+                return
+            self._json(200, {"ok": True, **result})
+            return
+        if path == "/api/tokens/revoke":
+            if role not in ADMIN_ROLES:
+                self._json(403, {"error": "forbidden", "message": "只有管理员可以吊销 API 令牌"})
+                return
+            body = self._read_json()
+            if body is None:
+                return
+            try:
+                record = service.revoke_api_token(int(body.get("id")))
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"error": "bad_request", "message": str(exc)})
+                return
+            self._json(200, {"ok": True, "token": record})
+            return
+
         body = self._read_json()
         if body is None:
             return
         if path == "/api/ban":
+            if role not in OPERATOR_ROLES:
+                self._json(403, {"error": "forbidden", "message": "当前令牌没有封禁权限"})
+                return
             try:
                 minutes = int(body.get("minutes", 60))
                 reason = str(body.get("reason") or "管理员手动封禁")
@@ -148,6 +320,9 @@ class ControlHandler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "ban": ban})
             return
         if path == "/api/unban":
+            if role not in OPERATOR_ROLES:
+                self._json(403, {"error": "forbidden", "message": "当前令牌没有解封权限"})
+                return
             try:
                 result = service.unban_ip(str(body.get("ip", "")))
             except ValueError as exc:
@@ -157,21 +332,23 @@ class ControlHandler(BaseHTTPRequestHandler):
             return
         self._json(404, {"error": "not_found"})
 
-    def _authorized(self, service: Citadel) -> bool:
+    def _authenticate(self, service: Citadel) -> Optional[Dict[str, Any]]:
         header = self.headers.get("Authorization", "")
         if not header.startswith("Bearer "):
-            return False
+            return None
         supplied = header[len("Bearer ") :].strip()
-        return hmac.compare_digest(supplied, service.token)
+        if not supplied:
+            return None
+        return service.authenticate_token(supplied)
 
-    def _read_json(self) -> Optional[Dict[str, Any]]:
+    def _read_json(self, max_bytes: int = 65536) -> Optional[Dict[str, Any]]:
         length_header = self.headers.get("Content-Length", "0")
         try:
             length = int(length_header)
         except ValueError:
             self._json(400, {"error": "bad_request", "message": "Content-Length 无效"})
             return None
-        if length < 0 or length > 65536:
+        if length < 0 or length > max_bytes:
             self._json(413, {"error": "payload_too_large"})
             return None
         raw = self.rfile.read(length) if length else b"{}"
@@ -227,7 +404,10 @@ class ControlHandler(BaseHTTPRequestHandler):
 
     def _json(self, status: int, payload: Any, extra: Optional[Dict[str, str]] = None) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self._respond(status, body, "application/json; charset=utf-8", extra)
+        headers = {"Cache-Control": "no-store"}
+        if extra:
+            headers.update(extra)
+        self._respond(status, body, "application/json; charset=utf-8", headers)
 
     def _respond(self, status: int, body: bytes, content_type: str, extra: Optional[Dict[str, str]] = None) -> None:
         try:

@@ -1,0 +1,12 @@
+# Replace the hostnames, then point them at the Citadel control/gateway ports.
+# Caddy terminates TLS and adds X-Forwarded-For automatically. The Citadel
+# gateway's gateway.trusted_proxies must include the address Caddy connects from.
+console.example.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:8787
+}
+
+app.example.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:8080
+}

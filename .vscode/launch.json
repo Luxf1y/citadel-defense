@@ -2,7 +2,7 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "城防：调试演示服务",
+      "name": "Citadel：调试演示服务",
       "type": "debugpy",
       "request": "launch",
       "module": "citadel",
@@ -12,7 +12,7 @@
       "justMyCode": true
     },
     {
-      "name": "城防：调试当前测试文件",
+      "name": "Citadel：调试当前测试文件",
       "type": "debugpy",
       "request": "launch",
       "module": "pytest",
@@ -23,4 +23,3 @@
     }
   ]
 }
-

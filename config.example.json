@@ -8,11 +8,13 @@
     "upstream": "http://127.0.0.1:9000",
     "demo_site": null,
     "trust_client_ip_header": false,
+    "trusted_proxies": ["127.0.0.1/32"],
     "max_body_bytes": 65536
   },
   "control": {
     "host": "127.0.0.1",
-    "port": 8787
+    "port": 8787,
+    "allow_remote": false
   },
   "protection": {
     "auto_ban": true,

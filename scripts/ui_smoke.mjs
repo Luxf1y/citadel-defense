@@ -6,10 +6,12 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CHROME = process.env.CITADEL_CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const PORT = 9333;
+const PORT = Number(process.env.CITADEL_CDP_PORT || 9333);
 const WIDTH = Number(process.env.CITADEL_UI_WIDTH || 1440);
-const HEIGHT = Number(process.env.CITADEL_UI_HEIGHT || 1320);
-const token = readFileSync(`${ROOT}/.citadel-data/admin_token`, 'utf8').trim();
+const HEIGHT = Number(process.env.CITADEL_UI_HEIGHT || 1400);
+const BASE = (process.env.CITADEL_CONTROL_URL || 'http://127.0.0.1:8787').replace(/\/$/, '');
+const TOKEN_FILE = process.env.CITADEL_TOKEN_FILE || `${ROOT}/.citadel-data/admin_token`;
+const token = readFileSync(TOKEN_FILE, 'utf8').trim();
 const profile = `${ROOT}/.cache/chrome-cdp-${Date.now()}`;
 const SHOT_DIR = `${ROOT}/.cache/ui-smoke`;
 mkdirSync(SHOT_DIR, { recursive: true });
@@ -21,8 +23,8 @@ const chrome = spawn(CHROME, [
   '--hide-scrollbars', `--user-data-dir=${profile}`, `--remote-debugging-port=${PORT}`, `--window-size=${WIDTH},${HEIGHT}`, 'about:blank',
 ], { stdio: 'ignore' });
 
-async function getJson(path) {
-  const res = await fetch(`http://127.0.0.1:${PORT}${path}`);
+async function getJson(pathname) {
+  const res = await fetch(`http://127.0.0.1:${PORT}${pathname}`);
   if (!res.ok) throw new Error(`CDP HTTP ${res.status}`);
   return res.json();
 }
@@ -88,43 +90,67 @@ try {
   await cdp('Log.enable');
   await cdp('Page.enable');
   await cdp('Emulation.setDeviceMetricsOverride', { width: WIDTH, height: HEIGHT, deviceScaleFactor: 1, mobile: false });
-  await cdp('Page.navigate', { url: `http://127.0.0.1:8787/#token=${encodeURIComponent(token)}` });
-  await sleep(2100);
-  const title = await evaluate('document.title');
-  const appHidden = await evaluate('document.getElementById("app").hidden');
-  const loginHidden = await evaluate('document.getElementById("loginScreen").hidden');
-  const layerCards = await evaluate('document.querySelectorAll("#layerGrid .layer-card").length');
-  const branch = await evaluate('location.hash');
-  await shot('overview-live.png');
-  console.log(JSON.stringify({ step: 'overview', title, appHidden, loginHidden, layerCards, branch }));
+  await cdp('Page.navigate', { url: `${BASE}/#token=${encodeURIComponent(token)}` });
 
-  const views = ['events', 'bans', 'intel', 'integrity', 'drill'];
+  let ready = false;
+  for (let i = 0; i < 60; i += 1) {
+    await sleep(250);
+    ready = await evaluate('Boolean(document.getElementById("app") && !document.getElementById("app").hidden)');
+    if (ready) break;
+  }
+  await sleep(600);
+  const summary = await evaluate(`(() => ({
+    title: document.title,
+    appHidden: document.getElementById('app').hidden,
+    loginHidden: document.getElementById('loginScreen').hidden,
+    navItems: document.querySelectorAll('.nav-item[data-view]').length,
+    kpiValues: [...document.querySelectorAll('.kpi-value')].map((node) => node.textContent),
+    pipelineItems: document.querySelectorAll('#pipelineGrid .pipeline-item').length,
+    alertRows: document.querySelectorAll('#alertsBody tr').length,
+    eventRows: document.querySelectorAll('#eventsBody tr').length,
+    chartSvg: Boolean(document.querySelector('#trafficChart svg')),
+    hash: location.hash,
+    role: document.body.dataset.role || ''
+  }))()`);
+  await shot('overview-live.png');
+  console.log(JSON.stringify({ step: 'overview', ...summary }));
+
+  const views = ['alerts', 'traffic', 'blocklist', 'policies', 'integrity', 'integrations'];
+  const visibility = [];
   for (const view of views) {
     await evaluate(`document.querySelector('.nav-item[data-view="${view}"]').click(); true`);
-    await sleep(850);
+    await sleep(350);
     const visible = await evaluate(`!document.querySelector('[data-view-panel="${view}"]').hidden`);
-    const checks = await evaluate(`(() => ({
-      events: document.querySelectorAll('#eventsBody tr').length,
-      bans: document.querySelectorAll('#bansBody tr').length,
-      rules: document.querySelectorAll('#ruleList details').length,
-      integrity: document.getElementById('integrityStatusCard').dataset.state,
-      drill: document.querySelectorAll('[data-drill]').length
-    }))()`);
-    console.log(JSON.stringify({ view, visible, checks }));
+    visibility.push({ view, visible });
+    console.log(JSON.stringify({ step: 'view', view, visible }));
     await shot(`view-${view}.png`);
   }
 
-  // Exercise the local drill button in the browser UI (honeypot → auto ban).
-  await evaluate('document.querySelector("[data-drill=honeypot]").click(); true');
-  await sleep(1300);
-  const drillText = await evaluate('document.getElementById("drillResult").innerText');
-  console.log(JSON.stringify({ step: 'drill-honeypot', text: drillText.slice(0, 180) }));
+  const alertRows = await evaluate('document.querySelectorAll("#alertsBody tr").length');
+  if (alertRows > 0) {
+    await evaluate('document.querySelector("#alertsBody [data-open-alert]").click(); true');
+    await sleep(300);
+    await shot('alert-drawer.png');
+    console.log(JSON.stringify({ step: 'alert-drawer', visible: await evaluate('!document.getElementById("alertDrawerBackdrop").hidden') }));
+    await evaluate('document.getElementById("alertCancel").click(); true');
+  }
+
+  const demo = await evaluate('Boolean(document.querySelector("#demoTools") && !document.querySelector("#demoTools").hidden)');
+  if (demo) {
+    await evaluate('document.querySelector(".nav-item[data-view=\\"integrations\\"]").click(); true');
+    await sleep(150);
+    await evaluate('document.querySelector("[data-drill=normal]").click(); true');
+    await sleep(900);
+    const text = await evaluate('document.getElementById("drillResult").innerText');
+    console.log(JSON.stringify({ step: 'demo-drill', text: text.slice(0, 180) }));
+  }
 
   console.log(JSON.stringify({ errors }, null, 2));
-  if (!appHidden && loginHidden && layerCards === 6 && errors.length === 0) {
-    console.log('UI_CHECK_OK');
-  } else {
+  if (summary.appHidden || !summary.loginHidden || summary.navItems !== 7 || summary.pipelineItems !== 6
+      || !summary.chartSvg || visibility.some((item) => !item.visible) || errors.length > 0) {
     process.exitCode = 1;
+  } else {
+    console.log('UI_CHECK_OK');
   }
 } catch (error) {
   console.error('UI_CHECK_FAILED', error.stack || error);

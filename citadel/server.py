@@ -66,7 +66,7 @@ class Runtime:
             "keep",
             "system.stopped",
             "info",
-            "城防停止",
+            "Citadel 停止",
             action="stop",
             details={},
             ts=self.service.clock(),
@@ -109,4 +109,4 @@ def run_until_interrupted(service: Citadel, with_scheduler: bool = True) -> None
         signal.signal(signal.SIGINT, previous_int)
         signal.signal(signal.SIGTERM, previous_term)
         runtime.stop()
-        print("城防已停止。", flush=True)
+        print("Citadel 已停止。", flush=True)

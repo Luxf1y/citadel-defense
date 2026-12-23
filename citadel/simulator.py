@@ -113,8 +113,8 @@ class Simulator:
                 "sqli": "SQL 注入探测",
                 "traversal": "目录穿越",
                 "scanner": "扫描器指纹",
-                "honeypot": "瓮城诱饵",
-                "rate": "护城河高频请求",
+                "honeypot": "诱饵路径",
+                "rate": "高频请求限流",
                 "normal": "正常访客",
             }[kind],
             "ip": client_ip,
@@ -157,5 +157,5 @@ class Simulator:
         if 429 in statuses:
             return "已触发限流，风险分继续累积"
         if kind == "honeypot" and 200 in statuses:
-            return "已进入瓮城诱饵并收到伪造响应"
+            return "已进入诱饵路径并收到伪造响应"
         return "请求已送到本地网关，请查看事件流"
