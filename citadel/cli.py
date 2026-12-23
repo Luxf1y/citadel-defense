@@ -218,6 +218,46 @@ def cmd_enforcement_check(args: argparse.Namespace) -> int:
         service.close()
 
 
+def cmd_node_enrollment_token(args: argparse.Namespace) -> int:
+    service = _service_from_args(args)
+    try:
+        if service.config.fleet.role != "center":
+            print("错误：此命令只能在 fleet.role=center 的配置上使用。", file=sys.stderr)
+            return 2
+        token = service.ensure_enrollment_token(rotate=args.rotate)
+        if args.rotate:
+            print("已轮换节点入网令牌；已入网节点使用各自的节点令牌，不受影响。", file=sys.stderr)
+        print(token)
+        return 0
+    finally:
+        service.close()
+
+
+def cmd_nodes(args: argparse.Namespace) -> int:
+    service = _service_from_args(args)
+    try:
+        if args.json:
+            _print_json({"nodes": service.list_nodes(), "summary": service.fleet_summary()})
+            return 0
+        nodes = service.list_nodes()
+        if not nodes:
+            print("尚无节点。请在中心打印节点入网令牌，并在节点配置 fleet.role=node 后启动。")
+            return 0
+        print("%-18s %-12s %-10s %-22s %s" % ("NODE", "STATUS", "VERSION", "LAST SEEN", "HOSTNAME"))
+        for node in nodes:
+            print("%-18s %-12s %-10s %-22s %s" % (
+                node["name"], node["status"], node["version"] or "-",
+                node["last_seen_time"] or "-", node["hostname"] or "-",
+            ))
+        summary = service.fleet_summary()
+        print("\n%d total · %d online · policy revision %d" % (
+            summary["total"], summary["online"], summary["policy_revision"]
+        ))
+        return 0
+    finally:
+        service.close()
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     path = Path(args.config).expanduser() if args.config else default_config_path()
     print("Python %s · %s · %s" % (platform.python_version(), platform.system(), platform.machine()))
@@ -318,6 +358,16 @@ def build_parser() -> argparse.ArgumentParser:
     login = with_config(sub.add_parser("login-url", help="显示控制台一键登录链接"))
     login.add_argument("--rotate", action="store_true", help="先轮换令牌，使已有会话失效")
     login.set_defaults(func=cmd_login)
+
+    enrollment = with_config(
+        sub.add_parser("node-enrollment-token", help="显示中心控制台的节点入网令牌")
+    )
+    enrollment.add_argument("--rotate", action="store_true", help="轮换入网令牌（已入网节点不受影响）")
+    enrollment.set_defaults(func=cmd_node_enrollment_token)
+
+    nodes = with_config(sub.add_parser("nodes", help="列出中心的注册节点"))
+    nodes.add_argument("--json", action="store_true")
+    nodes.set_defaults(func=cmd_nodes)
 
     enf = with_config(sub.add_parser("enforcement-check", help="查看当前封禁驱动及预检结果"))
     enf.set_defaults(func=cmd_enforcement_check)

@@ -1,10 +1,10 @@
 # Citadel Security Operations
 
-**可部署的本地主动防御网关与安全运营控制台。**
-从边缘请求拦截，到告警研判、权限控制、监控指标和证据导出，都在一个可审计的工作区里完成。
+**可部署的主动防御网关与安全运营控制台。**
+支持单机运行，也支持**一个中心控制台 + 多台边缘节点**：每台节点在本地拦截流量，中心统一看节点、告警、封禁与策略。
 
 [![Python](https://img.shields.io/badge/Python-3.9%2B-2563eb)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-70%20passed-2563eb)](tests/)
+[![Tests](https://img.shields.io/badge/tests-73%20passed-2563eb)](tests/)
 [![Repository](https://img.shields.io/badge/GitHub-citadel--defense-0f172a)](https://github.com/Luxf1y/citadel-defense)
 
 ![Citadel 安全总览](docs/screenshots/dashboard.png)
@@ -22,22 +22,24 @@ Citadel 把一层真实可用的 HTTP 安全网关和一个安全运营台放在
 - 文件完整性基线、篡改告警；
 - 带确认/指派/备注的告警处置队列；
 - 按角色划分的 API 令牌、事件接入 API；
+- 中心控制台与多节点 Agent：节点注册/心跳、事件汇总、节点告警与统一策略下发；
 - Prometheus 指标、健康检查、容器和 systemd 部署产物。
 
 **安全边界仍然不变：不会对外扫描、攻击或发送任何“反击”流量。** 这里的主动防御是本地、可逆、可审计的入口防护和运营响应。
 
-## v0.2 更新重点
+## v0.3 更新重点：中心控制台 + 多台节点
 
 | 方向 | 更新 |
 |---|---|
-| 视觉 | 全新白色主调 + 蓝色强调的安全运营台；左侧导航、KPI、真实 60 分钟请求/拦截趋势、组件状态、告警与活动流 |
-| 处置 | 新增告警队列：`待处理 → 已确认 → 已解决`，支持负责人与备注，30 分钟内按类型 + IP 自动归并重复事件 |
-| 接入 | 新增 `POST /api/ingest/events`，供 SIEM / EDR / 主机 Agent 推送事件；高危事件自动生成告警 |
-| 权限 | 新增 `viewer` / `analyst` / `admin` / `ingest` 四种 API 令牌角色，哈希存储、仅创建时显示明文、可吊销 |
-| 策略 | 控制台可持久化新增/移除 IP 或 CIDR 白名单；添加网段自动解除覆盖网段的 active ban |
-| 可观测性 | `/metrics` Prometheus 指标、`/healthz` 与 `/readyz`、更清晰的运维状态 |
-| 部署 | `Dockerfile`、`compose.yaml`、systemd 单元、Caddy 示例、生产配置模板、可信代理与 `X-Forwarded-For` 解析 |
-| 文档 | [部署指南](docs/DEPLOYMENT.md) · [运营手册](docs/OPERATIONS.md) · [HTTP API](docs/API.md) · [安全策略](SECURITY.md) · [更新日志](CHANGELOG.md) |
+| 运行角色 | `fleet.role`: `standalone`（单机）/ `center`（中心，不直接代理业务流量）/ `node`（本地网关 + NodeAgent） |
+| 节点管理 | 新“节点管理”视图；入网、心跳/在线状态、版本、主机、节点本地态势、节点告警、吊销 |
+| 汇总 | 节点批量上报事件；中心以 `node_id` 存储并生成告警，告警/日志支持按节点过滤；事件重传幂等 |
+| 统一策略 | 中心下发封禁、白名单与 WAF 规则包；节点持久化最后策略，离线继续执行，恢复后续传事件 |
+| 接入凭据 | 共享入网令牌生成一次性节点身份；节点令牌只存哈希、只允许 `/api/node/*`，可立即吊销 |
+| 运维 | 新 CLI `node-enrollment-token` / `nodes`，新中心/节点配置模板，节点指标与中心总览节点状态 |
+| 文档 | [多节点指南](docs/FLEET.md) · [开发功能手册](docs/DEVELOPER_MANUAL.md) · [部署指南](docs/DEPLOYMENT.md) · [运营手册](docs/OPERATIONS.md) · [HTTP API](docs/API.md) |
+
+> v0.2 的告警处置队列、API 令牌 RBAC、外部事件接入、白名单、签名情报、指标和容器/systemd 部署仍然保留。
 
 ## 快速开始（本地试用）
 
@@ -65,6 +67,28 @@ cd citadel-defense
 ```bash
 ./scripts/demo.sh --gateway-port 8081 --control-port 8788
 ```
+
+## 多节点模式
+
+把同一份代码分别用两个配置运行：
+
+```bash
+# 1) 中心主机：控制台 + 调度器，不启动网关
+cp config.center.example.json config.center.json
+.venv/bin/python -m citadel serve --config config.center.json
+.venv/bin/python -m citadel node-enrollment-token --config config.center.json
+
+# 2) 每台边缘主机：配置 fleet.role=node 与 center_url
+#    把上一步输出的入网令牌写入 enrollment_token_file
+cp config.node.example.json config.node.json
+.venv/bin/python -m citadel serve --config config.node.json
+```
+
+节点只向中心发起出站请求；中心不会主动连接节点。节点入网后自动心跳、上报本地事件，并在中心策略 revision 变化时拉取封禁、白名单和 WAF 规则包。中心“节点管理”页可以看在线状态、最近心跳、节点本地态势并吊销节点；告警与日志可以按节点筛选。
+
+![中心控制台的节点管理视图](docs/screenshots/nodes.png)
+
+完整流程、策略范围、离线行为和限制见 **[docs/FLEET.md](docs/FLEET.md)**。中心的节点/心跳/策略/事件 API 见 [docs/API.md](docs/API.md)。
 
 ### 本地演示怎么用
 
@@ -110,6 +134,7 @@ Docker 示例使用内置站点/演示情报。正式上线前请按 [docs/DEPLO
 5. **策略与白名单**：管理 IP/CIDR 白名单、查看签名情报与 WAF 规则、手动触发同步验签；
 6. **主机完整性**：查看 SHA-256 基线与新增/修改/删除 diff，手动触发巡检；
 7. **接入与集成**：创建最小权限 API 令牌、复制事件接入示例、查看健康与监控端点。
+8. **节点管理（center）**：查看多台节点的在线状态、本地态势与告警，吊销节点，复制接入步骤。
 
 详细值班流程和常见问题见 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
 
@@ -129,6 +154,9 @@ Docker 示例使用内置站点/演示情报。正式上线前请按 [docs/DEPLO
 | `analyst` | viewer + 告警处置、封禁/解封、完整性巡检、demo 演练 |
 | `admin` | 全部 + 同步情报、白名单、API 令牌管理 |
 | `ingest` | 只允许调用 `POST /api/ingest/events` |
+| `node`（节点令牌） | 只允许 `/api/node/*`：心跳、事件上报、策略拉取 |
+
+中心使用独立的共享入网令牌来完成首次节点入网；节点随后获得自己的节点令牌。节点令牌不是控制台登录令牌，也不能调用普通控制台 API。
 
 在「接入与集成」创建 `ingest` 令牌，然后：
 
@@ -188,13 +216,16 @@ scrape_configs:
 .venv/bin/python -m citadel enforcement-check
 .venv/bin/python -m citadel login-url
 .venv/bin/python -m citadel login-url --rotate   # 旧会话与旧 bootstrap token 失效
+.venv/bin/python -m citadel nodes --config config.center.json
+.venv/bin/python -m citadel node-enrollment-token --config config.center.json
+.venv/bin/python -m citadel node-enrollment-token --config config.center.json --rotate
 ```
 
 `ban` 同样经过安全护栏：回环、私网、链路本地等保留地址会被拒绝。
 
 ## 配置要点
 
-完整示例：[config.example.json](config.example.json) · 生产模板：[deploy/config.production.example.json](deploy/config.production.example.json) · 容器示例：[config.docker.json](config.docker.json)
+完整示例：[config.example.json](config.example.json) · 生产模板：[deploy/config.production.example.json](deploy/config.production.example.json) · 容器示例：[config.docker.json](config.docker.json) · 中心/节点模板：[config.center.example.json](config.center.example.json)、[config.node.example.json](config.node.example.json)
 
 - `mode`: `production` 使用真实策略与地址护栏；`demo` 允许本地演练与内置站点；
 - `gateway.trusted_proxies`: 仅填写真实 TLS 代理的 IP/CIDR；只有可信对端送来的 `X-Forwarded-For` 会被解析（从右向左取第一个非可信地址）；
@@ -204,6 +235,7 @@ scrape_configs:
 - `enforcement.mode`: 默认 `dry_run` 只做网关层封禁；macOS PF 是可选驱动，需手工安装并 root 启用；
 - 配置文件支持 `${ENV_VAR}` / `${ENV_VAR:-default}` 环境变量替换；
 - 事件保留由 `retention_days` 控制（默认 30 天，demo 14 天）。
+- `fleet.role`: `standalone` / `center` / `node`。节点需要 `fleet.center_url` 与 `fleet.enrollment_token` 或 `fleet.enrollment_token_file`；生产用 HTTPS 并保持 `verify_tls=true`。中心策略目前覆盖封禁/白名单/WAF 规则包；限流阈值、诱饵路径、完整性路径等本地运行设置仍由每个节点配置决定。
 
 ## 安全边界与当前边界
 
@@ -214,22 +246,23 @@ scrape_configs:
 **当前明确尚未包含**（不把它称为已完成“商业级”）：
 
 - 人员账号、SSO/OIDC、MFA、双人审批、多租户隔离；
-- PostgreSQL 或跨可用区多副本高可用；
+- 中心控制面目前为单节点 SQLite，尚无 PostgreSQL / 多副本高可用；
+- 节点分组/灰度策略、远程升级/重启、节点重命名或删除 UI；
 - Linux 主机级防火墙驱动（nftables/iptables）；
 - 外部安全认证/渗透测试——本仓库不声称 SOC 2、ISO 27001 或等保合规。
 
-目前它是一个**可部署的单节点生产化安全运营基线**，适合作为自托管、可审计的入口防护/告警层，并应由组织按 [SECURITY.md](SECURITY.md) 完成威胁建模、基线加固和变更流程后再用于生产。
+目前它是一个**可部署的单机或单中心多节点生产化安全运营基线**，适合作为自托管、可审计的入口防护/告警层，并应由组织按 [SECURITY.md](SECURITY.md) 完成威胁建模、基线加固和变更流程后再用于生产。
 
 ## 测试与开发
 
 ```bash
-./scripts/test.sh          # 70 个 pytest 测试
+./scripts/test.sh          # 73 个 pytest 测试
 node --check citadel/static/app.js
 node scripts/ui_smoke.mjs  # 启动 demo 后运行；输出 UI_CHECK_OK 并写入 .cache/ui-smoke/
 CITADEL_DATA_DIR=.citadel-data ./scripts/backup.sh  # 运行时 SQLite 在线备份
 ```
 
-当前测试覆盖：WAF 规则/编码绕过/自定义规则校验、风险窗口/白名单/保留地址护栏、自动封禁与重复升级、诱饵/限流/封禁到期、网关+控制台 HTTP 鉴权、签名情报篡改/回滚拒绝、完整性基线、Webhook 冷却、PF 驱动安全过滤，以及新增的告警归并/处置、RBAC 与令牌吊销、事件接入、持久化白名单、指标、可信代理头。
+当前测试覆盖：WAF 规则/编码绕过/自定义规则校验、风险窗口/白名单/保留地址护栏、自动封禁与重复升级、诱饵/限流/封禁到期、网关+控制台 HTTP 鉴权、签名情报篡改/回滚拒绝、完整性基线、Webhook 冷却、PF 驱动安全过滤、告警归并/处置、RBAC 与令牌吊销、事件接入、持久化白名单、指标、可信代理头，以及节点入网、心跳、中心策略下发/解封、节点事件汇总与幂等、节点过滤、吊销。
 
 UI 冒烟脚本可指定其他控制台地址/令牌文件：
 
@@ -243,6 +276,8 @@ node scripts/ui_smoke.mjs
 
 开发/架构细节：
 
+- [docs/DEVELOPER_MANUAL.md](docs/DEVELOPER_MANUAL.md) — **开发功能手册**：运行角色、功能索引、数据模型、节点协议、如何扩展 API/规则/UI/配置；
+- [docs/FLEET.md](docs/FLEET.md) — 中心 + 多节点部署、策略语义、离线与限制；
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 请求流水线、情报格式、数据模型与安全模型；
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — 容器、systemd、反向代理、备份恢复；
 - [docs/OPERATIONS.md](docs/OPERATIONS.md) — 值班/告警/封禁/接入运营手册；

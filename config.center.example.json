@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "mode": "production",
+  "data_dir": "/var/lib/citadel-center",
+  "gateway": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "upstream": null,
+    "demo_site": null,
+    "trust_client_ip_header": false,
+    "trusted_proxies": [],
+    "max_body_bytes": 65536
+  },
+  "control": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "allow_remote": false
+  },
+  "protection": {
+    "auto_ban": true,
+    "ban_threshold": 80,
+    "score_window_seconds": 900,
+    "ban_minutes": 30,
+    "max_ban_minutes": 1440,
+    "allowlist": [],
+    "rate_capacity": 60,
+    "rate_refill_per_second": 1.0,
+    "tarpit_enabled": true,
+    "tarpit_delay_ms": 350,
+    "honeypot_paths": []
+  },
+  "integrity": {
+    "enabled": false,
+    "watch_paths": [],
+    "interval_seconds": 60,
+    "max_file_bytes": 1048576
+  },
+  "feeds": {
+    "enabled": false,
+    "manifest": "https://feeds.example.invalid/citadel/manifest.json",
+    "public_key": "/etc/citadel/feed-signing-public.pem",
+    "sync_seconds": 300,
+    "max_download_bytes": 1048576,
+    "initial_sync": true
+  },
+  "beacon": {
+    "webhook_url": null,
+    "min_severity": "high",
+    "cooldown_seconds": 30
+  },
+  "enforcement": {
+    "mode": "dry_run",
+    "pf_anchor": "com.citadel",
+    "pf_table": "citadel_blocklist"
+  },
+  "retention_days": 30,
+  "fleet": {
+    "role": "center"
+  }
+}

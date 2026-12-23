@@ -10,7 +10,7 @@
   # or minor / major / an explicit X.Y.Z
   ```
 
-  The script bumps both version files, runs the 70-test suite, commits, creates
+  The script bumps both version files, runs the 73-test suite, commits, creates
   annotated tag `vX.Y.Z`, and atomically pushes `main` plus the tag.
 - Never commit `.citadel-data/`, `.venv/`, `.cache/`, `.env*`, browser state or
   real credentials. `feeds/demo_private.pem` is a deliberately public demo key

@@ -27,7 +27,11 @@ class ControlServer(ThreadingHTTPServer):
 
     def __init__(self, service: Citadel):
         self.service = service
-        self.simulator = Simulator(service) if service.config.demo else None
+        self.simulator = (
+            Simulator(service)
+            if service.config.demo and service.config.fleet.role != "center"
+            else None
+        )
         super().__init__((service.config.control.host, service.config.control.port), ControlHandler)
 
 
@@ -78,6 +82,27 @@ class ControlHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not_found"})
             return
 
+        if method == "POST" and path == "/api/node/enroll":
+            header = self.headers.get("Authorization", "")
+            supplied = header[len("Bearer ") :].strip() if header.startswith("Bearer ") else ""
+            if not service.check_enrollment_token(supplied):
+                self._json(
+                    401,
+                    {"error": "unauthorized", "message": "节点入网令牌无效"},
+                    {"WWW-Authenticate": 'Bearer realm="citadel-enrollment"'},
+                )
+                return
+            body = self._read_json()
+            if body is None:
+                return
+            try:
+                result = service.register_node(body, source_ip=self.client_address[0])
+            except ValueError as exc:
+                self._json(400, {"error": "bad_request", "message": str(exc)})
+                return
+            self._json(200, result)
+            return
+
         principal = self._authenticate(service)
         if principal is None:
             self._json(
@@ -89,6 +114,12 @@ class ControlHandler(BaseHTTPRequestHandler):
         if method == "GET" and path == "/api/auth/me":
             self._json(200, {"principal": principal, "permissions": self._permissions(principal)})
             return
+        if principal.get("role") == "node":
+            if not path.startswith("/api/node/"):
+                self._json(403, {"error": "forbidden", "message": "节点令牌只能访问 /api/node/*"})
+                return
+            self._route_node(method, path, query, service, principal)
+            return
         if method == "GET":
             self._route_get(path, query, service, principal)
             return
@@ -96,6 +127,51 @@ class ControlHandler(BaseHTTPRequestHandler):
             self._route_post(path, service, principal)
             return
         self._json(405, {"error": "method_not_allowed"})
+
+    def _route_node(
+        self,
+        method: str,
+        path: str,
+        query: Dict[str, Any],
+        service: Citadel,
+        principal: Dict[str, Any],
+    ) -> None:
+        node_id = str(principal["node_id"])
+        if method == "GET" and path == "/api/node/policy":
+            known_raw = query.get("known_revision", [None])[0]
+            known: Optional[int] = None
+            if known_raw not in {None, ""}:
+                try:
+                    known = int(known_raw)
+                except (TypeError, ValueError):
+                    known = None
+            self._json(200, service.fleet_policy_snapshot(known_revision=known))
+            return
+        if method == "POST" and path == "/api/node/heartbeat":
+            body = self._read_json()
+            if body is None:
+                return
+            try:
+                result = service.record_node_heartbeat(
+                    node_id, body, source_ip=self.client_address[0]
+                )
+            except ValueError as exc:
+                self._json(400, {"error": "bad_request", "message": str(exc)})
+                return
+            self._json(200, result)
+            return
+        if method == "POST" and path == "/api/node/events":
+            body = self._read_json(max_bytes=262144)
+            if body is None:
+                return
+            try:
+                result = service.ingest_node_events(node_id, body.get("events"))
+            except ValueError as exc:
+                self._json(400, {"error": "bad_request", "message": str(exc)})
+                return
+            self._json(200, result)
+            return
+        self._json(404, {"error": "not_found"})
 
     @staticmethod
     def _permissions(principal: Dict[str, Any]) -> Dict[str, bool]:
@@ -119,17 +195,23 @@ class ControlHandler(BaseHTTPRequestHandler):
             ip = query.get("ip", [None])[0] or None
             layer = query.get("layer", [None])[0] or None
             severity = query.get("min_severity", [None])[0] or None
-            items = service.list_events(limit=limit, ip=ip, layer=layer, min_severity=severity)
+            node_id = query.get("node_id", [None])[0] or None
+            items = service.list_events(
+                limit=limit, ip=ip, layer=layer, min_severity=severity, node_id=node_id
+            )
             self._json(200, {"events": items, "count": len(items)})
             return
         if path == "/api/alerts":
             status = query.get("status", [None])[0] or None
             severity = query.get("severity", [None])[0] or None
             limit = self._positive_int(query.get("limit", ["200"])[0], 200, 1, 500)
+            node_id = query.get("node_id", [None])[0] or None
             self._json(
                 200,
                 {
-                    "alerts": service.list_alerts(status=status, severity=severity, limit=limit),
+                    "alerts": service.list_alerts(
+                        status=status, severity=severity, limit=limit, node_id=node_id
+                    ),
                     "summary": service.store.alert_summary(),
                 },
             )
@@ -167,6 +249,12 @@ class ControlHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/integrity":
             self._json(200, service.integrity.status())
+            return
+        if path == "/api/nodes":
+            self._json(
+                200,
+                {"nodes": service.list_nodes(), "summary": service.fleet_summary()},
+            )
             return
         self._json(404, {"error": "not_found"})
 
@@ -302,6 +390,20 @@ class ControlHandler(BaseHTTPRequestHandler):
                 return
             self._json(200, {"ok": True, "token": record})
             return
+        if path == "/api/nodes/revoke":
+            if role not in ADMIN_ROLES:
+                self._json(403, {"error": "forbidden", "message": "只有管理员可以吊销节点"})
+                return
+            body = self._read_json()
+            if body is None:
+                return
+            try:
+                node = service.revoke_node(str(body.get("node_id", "")))
+            except ValueError as exc:
+                self._json(400, {"error": "bad_request", "message": str(exc)})
+                return
+            self._json(200, {"ok": True, "node": node})
+            return
 
         body = self._read_json()
         if body is None:
@@ -339,7 +441,10 @@ class ControlHandler(BaseHTTPRequestHandler):
         supplied = header[len("Bearer ") :].strip()
         if not supplied:
             return None
-        return service.authenticate_token(supplied)
+        token_principal = service.authenticate_token(supplied)
+        if token_principal is not None:
+            return token_principal
+        return service.authenticate_node_token(supplied)
 
     def _read_json(self, max_bytes: int = 65536) -> Optional[Dict[str, Any]]:
         length_header = self.headers.get("Content-Length", "0")

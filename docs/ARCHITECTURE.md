@@ -22,6 +22,7 @@ Citadel 是一个**本地运行、可部署、可审计**的入口防护与安�
 | 状态库 | `citadel/store.py` | SQLite：`events`、`bans`、`feed_history`、`meta`、`alerts`、`api_tokens`、`allowlist_entries` |
 | 服务层 | `citadel/service.py` | 情报、封禁、白名单、告警、令牌、事件接入、指标、健康与证据 |
 | 控制面 | `citadel/control.py` + `citadel/static/` | 带 RBAC 的 JSON API、单页控制台、Prometheus 指标、静态资源（CSP） |
+| 节点 Agent | `citadel/fleet.py` | 节点入网、心跳、批量事件上报、中心策略拉取；中心侧节点表与策略快照由 service/store 实现 |
 | 情报更新 | `citadel/feeds.py` | Ed25519 验签、SHA-256 文件校验、单调版本防回滚、规则包白名单与原子应用 |
 | 完整性 | `citadel/integrity.py` | 对配置目录做 SHA-256 基线，发现新增/删除/修改并产生高危告警 |
 | Webhook | `citadel/beacon.py` | 轮询高危事件并批量投递，带冷却与失败重试 |
@@ -172,7 +173,7 @@ WAF 检查 `path`、`query`、`body`、`user_agent`、`method`，对 URL 最多�
 
 ## 9. 存储与调度
 
-- SQLite：`events`、`bans`、`feed_history`、`meta`、`alerts`、`api_tokens`、`allowlist_entries`，WAL 模式、线程锁、`busy_timeout`。
+- SQLite：`events`、`bans`、`feed_history`、`meta`、`alerts`、`api_tokens`、`allowlist_entries`、`nodes`，WAL 模式、线程锁、`busy_timeout`。`events`/`alerts` 有 `node_id`；`events` 还有 `node_event_id`。
 - 数据目录默认 `.citadel-data/`（700）；`admin_token` 600、256-bit 随机、首次需要时生成；`integrity_baseline.json` 与 `citadel.db` 同目录。
 - 调度器单守护线程：情报同步、完整性检查、封禁驱动同步、Webhook 轮询、事件保留清理。
 - 事件默认保留 14 天（demo）/30 天（docker 模板）；风险窗口与令牌桶是内存状态，重启归零；封禁、规则、基线、事件、告警、令牌与情报版本持久化。
@@ -195,3 +196,43 @@ WAF 检查 `path`、`query`、`body`、`user_agent`、`method`，对 URL 最多�
 - 没有 Linux 主机级防火墙驱动；macOS PF 是可选手工启用；
 - 风险窗口与令牌桶为内存状态，重启归零；持久封禁不受影响；
 - 不实现“打回去”：不扫描外部目标、不执行漏洞利用、不发起 DDoS；主动防御是本地、可逆、可审计的封禁、诱饵、延迟、告警与取证。
+
+## 12. 多节点：中心控制面 / 数据面
+
+### 12.1 角色与进程
+
+- `fleet.role=center`：`Runtime` 不启动 `GatewayServer`，只启动控制台、调度器。节点通过中心 control 端口注册、心跳、上传事件并拉取策略。
+- `fleet.role=node`：启动本地网关、本地控制台、调度器与 `NodeAgent` 线程；节点流量防护仍在其本机网关完成。节点只发起出站连接。
+- `fleet.role=standalone`：默认的单机完整模式，不使用中心。
+
+### 12.2 身份
+
+- **入网令牌**：中心 `data_dir/node_enrollment_token` 的共享秘密（600）；`POST /api/node/enroll` 验证它，创建一个节点记录与 `ct_node_...` 一次性节点令牌。
+- 节点令牌哈希存 `nodes.token_hash`，明文仅保存在节点 `node_credentials.json`；节点认证走 `Citadel.authenticate_node_token()`。
+- `role=node` 的 principal 只可调用 `/api/node/{enroll,heartbeat,events,policy}`（enroll 是入网前 token）的路由；普通 API token 与节点 token 不能互相越权。
+- `POST /api/nodes/revoke` (admin) 设置 `revoked_at`，节点令牌立即 401。
+
+### 12.3 事件与告警汇入
+
+- 节点本地写入 `events` 后，NodeAgent 按 `fleet_node_event_cursor` 增量批量 `POST /api/node/events`；
+- 中心 `nodes.last_event_id` 是每节点幂等水位：`node_event_id <= last_event_id` 被跳过；事务内写事件并更新水位；
+- 中心事件带 `node_id` / `node_event_id`；告警 fingerprint 变为 `node:<node_id>|type|ip`，不同节点不会合并。中心告警列表/事件列表支持 `node_id` 过滤。
+- NodeAgent 首次入网把 cursor 放在当前最新 event id，只上传入网之后发生的事件；避免上线时回灌全部历史。
+
+### 12.4 策略分发
+
+- `meta.fleet_policy_revision` 是全局策略计数器；`ban_ip`、`unban_ip`、`add_allowlist`、`remove_allowlist`、`sync_feed` 成功和中心规则包变动会 `_bump_fleet_policy()`。
+- 心跳响应返回当前 revision；节点 `applied_center_policy_revision` 不同时调用 `GET /api/node/policy?known_revision=N`，相同则最小响应 `changed:false`。
+- 快照内容：`bans`（中心所有 active bans）、`allowlist`、`rule_pack`（中心 `custom_rule_pack`）。节点 `apply_center_policy()` 校验 schema/revision/IP/CIDR/规则包后应用；旧的 revision 被拒绝。
+- 落地语义：`Store.apply_center_bans()` 只替换 `source=center` 的封禁，节点本地 `manual`/`auto` 保留；中心快照中的白名单与本地 config/动态白名单合并；规则包在内存中替换节点 `rules`，不覆盖节点本地 signed feed 的 meta（节点应把 `feeds.enabled` 设为 false 让中心负责规则）。
+- 节点将最后成功快照写入 `meta.fleet_center_policy`，启动时 `_restore_center_policy()` 恢复；中心不可达时继续用最后策略，事件本地缓冲，恢复后按 cursor 补传。
+
+### 12.5 在线判定与观测
+
+- `list_nodes` 依据 `last_seen_at`、`heartbeat_seconds` 计算 online/offline/pending/revoked；阈值 `max(30, min(300, 3 × heartbeat_seconds))`。
+- `/api/overview` 增加 `fleet`、`fleet_summary`；`/metrics` 增加 nodes 与 policy revision 指标；控制台节点页显示每节点 summary、事件数、告警数、最近心跳，并支持吊销与告警/日志节点过滤。
+- 中心自身 `overview` 的请求/拦截统计来自聚合后的 `events`，但中心 `bans` 列表只表示中心策略名单；节点本地自动封禁不自动进入中心策略。若要中心统一封禁，由人工/API 在中心执行 `ban_ip` 后经策略 revision 下发。
+
+### 12.6 当前边界
+
+单中心 SQLite、无 HA；无节点分组/灰度、远程命令通道、远程配置（阈值/限流/诱饵等仍由节点本地配置）、节点删除/重命名。详见 `docs/FLEET.md`。

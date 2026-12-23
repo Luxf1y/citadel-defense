@@ -5,6 +5,7 @@ import signal
 import threading
 from typing import Any, Dict, Optional
 
+from . import __version__
 from .control import ControlServer, run_control
 from .gateway import GatewayServer, run_gateway
 from .scheduler import Scheduler
@@ -24,15 +25,18 @@ class Runtime:
         self.gateway: Optional[GatewayServer] = None
         self.control: Optional[ControlServer] = None
         self.scheduler: Optional[Scheduler] = None
+        self.node_agent: Optional[Any] = None
 
     def start(self) -> "Runtime":
         self.service.initialize()
+        role = self.service.config.fleet.role
         gateway = None
         try:
-            gateway = GatewayServer(self.service)
-            thread = threading.Thread(target=gateway.serve_forever, name="citadel-gateway", daemon=True)
-            thread.start()
-            self.gateway = gateway
+            if role != "center":
+                gateway = GatewayServer(self.service)
+                thread = threading.Thread(target=gateway.serve_forever, name="citadel-gateway", daemon=True)
+                thread.start()
+                self.gateway = gateway
             control = ControlServer(self.service)
             control_thread = threading.Thread(
                 target=control.serve_forever, name="citadel-control", daemon=True
@@ -48,9 +52,17 @@ class Runtime:
         if self.with_scheduler:
             self.scheduler = Scheduler(self.service)
             self.scheduler.start()
+        if role == "node":
+            from .fleet import NodeAgent
+
+            self.node_agent = NodeAgent(self.service)
+            self.node_agent.start()
         return self
 
     def stop(self) -> None:
+        if self.node_agent is not None:
+            self.node_agent.stop()
+            self.node_agent = None
         if self.scheduler is not None:
             self.scheduler.stop()
             self.scheduler = None
@@ -91,16 +103,25 @@ def run_until_interrupted(service: Citadel, with_scheduler: bool = True) -> None
     previous_term = signal.getsignal(signal.SIGTERM)
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
+    role = service.config.fleet.role
     print("", flush=True)
-    print("  ╔══════════════════════════════════════════════════════════════╗")
-    print("  ║                    城 防   C I T A D E L                      ║")
-    print("  ╚══════════════════════════════════════════════════════════════╝")
-    print("  模式：%s    封禁驱动：%s" % (service.config.mode, service.config.enforcement.mode))
-    print("  受保护入口：%s" % service.gateway_url)
-    print("  控制台：%s" % service.control_url)
-    print("  一键登录（含本机令牌，请勿转发）：")
+    print("Citadel Security Operations v%s · %s · role=%s" % (
+        __version__,
+        service.config.mode,
+        role,
+    ))
+    if role != "center":
+        print("  Gateway: %s" % service.gateway_url)
+    print("  Console: %s" % service.control_url)
+    if role == "center":
+        print("  Center: waiting for edge nodes to enroll")
+        print("  Enrollment token file: %s" % service.config.enrollment_token_path)
+        print("  Print token: python -m citadel node-enrollment-token")
+    if role == "node":
+        print("  Edge center: %s" % (service.config.fleet.center_url or "—"))
+    print("  One-time login (contains local token, do not forward):")
     print("  %s" % service.login_url)
-    print("  按 Ctrl+C 停止。")
+    print("  Press Ctrl+C to stop.")
     print("", flush=True)
     try:
         while not stop_event.wait(0.5):

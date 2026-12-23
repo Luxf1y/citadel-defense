@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.3.0 — 2026-12-23
+
+### Added
+
+- 多节点架构：`fleet.role=center` 的中心控制台不启动本地网关；`fleet.role=node` 的边缘节点运行本地网关 + NodeAgent；
+- 节点注册、共享入网令牌、每节点独立令牌（哈希存储）、心跳、在线/离线/已吊销状态、节点吊销；
+- 节点事件批量上报、按节点 `last_event_id` 水位幂等写入、`events`/`alerts` 的 `node_id`、按节点筛选告警/日志；
+- 中心策略快照与 revision：`bans`、`allowlist`、`rule_pack` 统一下发；节点持久化最后快照、离线继续执行、旧 revision 拒绝；
+- 新增中心“节点管理”视图、概览节点在线胶囊、节点 KPI、节点接入步骤、节点告警列；
+- 新 CLI：`node-enrollment-token [--rotate]`、`nodes [--json]`；
+- 新配置：`config.center.example.json`、`config.node.example.json`、`fleet.*` 配置解析与校验；
+- 新文档：`docs/FLEET.md`、`docs/DEVELOPER_MANUAL.md`（开发功能手册），以及 API/部署/运营/架构/安全文档中的多节点章节；
+- 中心 `/metrics` 新增 `citadel_nodes_total|online|offline|revoked`、`citadel_policy_revision`；
+- 测试新增 `tests/test_fleet.py`（3 项），共 73 项。
+
+### Changed
+
+- `Runtime` 根据 role 跳过中心网关并启动 NodeAgent；
+- SQLite 采用 additive migration，为旧库加 `events.node_id`、`events.node_event_id`、`alerts.node_id` 和 `nodes` 表；
+- 中心手动封禁/中心 feed/白名单/规则变化自动 bump 策略 revision；
+- 节点本地 `manual`/`auto` 封禁不被中心策略清除；中心 `source=center` 封禁可被中心快照 reconcile。
+
+### Limitations
+
+- 中心为单节点 SQLite，无 HA/PostgreSQL；无节点分组、灰度策略、远程升级/重启、节点删除/重命名 UI；
+- 中心策略不包含限流阈值、诱饵路径、完整性路径等本地运行设置；
+- 节点本地自动封禁不会自动成为全网策略；需值班人员在中心确认后手动/API 封禁；
+- 人员账号、SSO/OIDC、MFA、双人审批与合规认证仍未包含。
+
 ## v0.2.0 — 2026-12-23
 
 从演示型原型升级为生产化安全运营基线。

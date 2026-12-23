@@ -20,7 +20,9 @@ CREATE TABLE IF NOT EXISTS events (
     ip TEXT,
     action TEXT NOT NULL DEFAULT '',
     message TEXT NOT NULL,
-    details TEXT NOT NULL DEFAULT '{}'
+    details TEXT NOT NULL DEFAULT '{}',
+    node_id TEXT,
+    node_event_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS idx_events_type_ts ON events(type, ts);
@@ -68,7 +70,8 @@ CREATE TABLE IF NOT EXISTS alerts (
     note TEXT NOT NULL DEFAULT '',
     occurrences INTEGER NOT NULL DEFAULT 1,
     event_id INTEGER,
-    fingerprint TEXT NOT NULL
+    fingerprint TEXT NOT NULL,
+    node_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status, last_seen);
 CREATE INDEX IF NOT EXISTS idx_alerts_fingerprint ON alerts(fingerprint, last_seen);
@@ -90,6 +93,25 @@ CREATE TABLE IF NOT EXISTS allowlist_entries (
     note TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS nodes (
+    node_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    hostname TEXT NOT NULL DEFAULT '',
+    version TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT '',
+    token_hash TEXT NOT NULL UNIQUE,
+    token_prefix TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '[]',
+    created_at REAL NOT NULL,
+    last_seen_at REAL,
+    heartbeat_seconds INTEGER NOT NULL DEFAULT 15,
+    last_event_id INTEGER NOT NULL DEFAULT 0,
+    last_summary TEXT NOT NULL DEFAULT '{}',
+    source_ip TEXT,
+    revoked_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_nodes_last_seen ON nodes(last_seen_at);
 """
 
 ALERTABLE_TYPES = {
@@ -124,7 +146,21 @@ class Store:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(SCHEMA)
+            self._migrate()
             self._conn.commit()
+
+    def _migrate(self) -> None:
+        """Additive migrations for existing local databases (never drop user data)."""
+        event_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(events)").fetchall()}
+        if "node_id" not in event_cols:
+            self._conn.execute("ALTER TABLE events ADD COLUMN node_id TEXT")
+        if "node_event_id" not in event_cols:
+            self._conn.execute("ALTER TABLE events ADD COLUMN node_event_id INTEGER")
+        alert_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(alerts)").fetchall()}
+        if "node_id" not in alert_cols:
+            self._conn.execute("ALTER TABLE alerts ADD COLUMN node_id TEXT")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_events_node_ts ON events(node_id, ts)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_node_status ON alerts(node_id, status)")
 
     def close(self) -> None:
         with self._lock:
@@ -155,19 +191,21 @@ class Store:
         action: str = "",
         details: Optional[Dict[str, Any]] = None,
         ts: Optional[float] = None,
+        node_id: Optional[str] = None,
+        node_event_id: Optional[int] = None,
     ) -> int:
         stamp = utc_now() if ts is None else ts
         payload = json.dumps(details or {}, ensure_ascii=False, separators=(",", ":"))
         with self._lock, self._conn:
             cur = self._conn.execute(
-                "INSERT INTO events(ts, layer, type, severity, ip, action, message, details) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                (stamp, layer, type, severity, ip, action, message, payload),
+                "INSERT INTO events(ts, layer, type, severity, ip, action, message, details, node_id, node_event_id) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (stamp, layer, type, severity, ip, action, message, payload, node_id, node_event_id),
             )
             event_id = int(cur.lastrowid)
             if _should_alert(type, severity):
                 self._upsert_alert_from_event(
-                    self._conn, event_id, stamp, layer, type, severity, message, ip, details or {}
+                    self._conn, event_id, stamp, layer, type, severity, message, ip, details or {}, node_id=node_id
                 )
             return event_id
 
@@ -182,9 +220,12 @@ class Store:
         message: str,
         ip: Optional[str],
         details: Dict[str, Any],
+        node_id: Optional[str] = None,
     ) -> None:
         """Group open alerts by type+IP in a 30-minute window to avoid alert floods."""
         fingerprint = "%s|%s" % (kind, ip or "global")
+        if node_id:
+            fingerprint = "node:%s|%s" % (node_id, fingerprint)
         rank = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
         row = conn.execute(
             "SELECT * FROM alerts WHERE fingerprint = ? AND status IN ('open','acknowledged') "
@@ -210,8 +251,8 @@ class Store:
             return
         conn.execute(
             "INSERT INTO alerts(created_at, updated_at, last_seen, severity, type, layer, title, description, "
-            "ip, status, assignee, note, occurrences, event_id, fingerprint) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, '', 1, ?, ?)",
+            "ip, status, assignee, note, occurrences, event_id, fingerprint, node_id) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, '', 1, ?, ?, ?)",
             (
                 stamp,
                 stamp,
@@ -224,6 +265,7 @@ class Store:
                 ip,
                 event_id,
                 fingerprint,
+                node_id,
             ),
         )
 
@@ -244,6 +286,8 @@ class Store:
             "action": row["action"],
             "message": row["message"],
             "details": details,
+            "node_id": row["node_id"] if "node_id" in row.keys() else None,
+            "node_event_id": row["node_event_id"] if "node_event_id" in row.keys() else None,
         }
 
     def list_events(
@@ -252,6 +296,7 @@ class Store:
         since: Optional[float] = None,
         ip: Optional[str] = None,
         types: Optional[Iterable[str]] = None,
+        node_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         limit = max(1, min(int(limit), 500))
         clauses = []
@@ -267,6 +312,9 @@ class Store:
             if values:
                 clauses.append("type IN (%s)" % ",".join("?" for _ in values))
                 args.extend(values)
+        if node_id:
+            clauses.append("node_id = ?")
+            args.append(node_id)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         args.append(limit)
         with self._lock:
@@ -290,6 +338,7 @@ class Store:
         types: Optional[Iterable[str]] = None,
         severity: Optional[str] = None,
         severity_at_least: Optional[str] = None,
+        node_id: Optional[str] = None,
     ) -> int:
         clauses = ["ts >= ?"]
         args: List[Any] = [since]
@@ -308,6 +357,9 @@ class Store:
             allowed = [name for name, rank in order.items() if rank >= order[severity_at_least]]
             clauses.append("severity IN (%s)" % ",".join("?" for _ in allowed))
             args.extend(allowed)
+        if node_id:
+            clauses.append("node_id = ?")
+            args.append(node_id)
         with self._lock:
             row = self._conn.execute(
                 "SELECT COUNT(*) AS n FROM events WHERE " + " AND ".join(clauses), args
@@ -399,6 +451,7 @@ class Store:
             "note": row["note"],
             "occurrences": int(row["occurrences"]),
             "event_id": row["event_id"],
+            "node_id": row["node_id"] if "node_id" in row.keys() else None,
         }
 
     def list_alerts(
@@ -406,6 +459,7 @@ class Store:
         status: Optional[str] = None,
         severity: Optional[str] = None,
         limit: int = 200,
+        node_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         clauses: List[str] = []
         args: List[Any] = []
@@ -415,6 +469,9 @@ class Store:
         if severity:
             clauses.append("severity = ?")
             args.append(severity)
+        if node_id:
+            clauses.append("node_id = ?")
+            args.append(node_id)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         args.append(max(1, min(int(limit), 500)))
         with self._lock:
@@ -566,6 +623,223 @@ class Store:
         with self._lock, self._conn:
             cur = self._conn.execute("DELETE FROM allowlist_entries WHERE network = ?", (network,))
         return cur.rowcount > 0
+
+    # --------------------------------------------------------------------- fleet
+    @staticmethod
+    def _node(row: sqlite3.Row) -> Dict[str, Any]:
+        def loaded(value: str, fallback: Any) -> Any:
+            try:
+                return json.loads(value or "")
+            except (TypeError, json.JSONDecodeError):
+                return fallback
+
+        return {
+            "node_id": row["node_id"],
+            "name": row["name"],
+            "hostname": row["hostname"],
+            "version": row["version"],
+            "mode": row["mode"],
+            "prefix": row["token_prefix"],
+            "tags": loaded(row["tags"], []),
+            "created_at": row["created_at"],
+            "created_time": iso_time(row["created_at"]),
+            "last_seen_at": row["last_seen_at"],
+            "last_seen_time": iso_time(row["last_seen_at"]) if row["last_seen_at"] else None,
+            "heartbeat_seconds": int(row["heartbeat_seconds"] or 15),
+            "last_event_id": int(row["last_event_id"] or 0),
+            "last_summary": loaded(row["last_summary"], {}),
+            "source_ip": row["source_ip"],
+            "revoked_at": row["revoked_at"],
+            "revoked_time": iso_time(row["revoked_at"]) if row["revoked_at"] else None,
+        }
+
+    def create_node(
+        self,
+        node_id: str,
+        name: str,
+        hostname: str,
+        version: str,
+        mode: str,
+        token_hash: str,
+        token_prefix: str,
+        tags: List[str],
+        heartbeat_seconds: int,
+        source_ip: Optional[str],
+        now: float,
+    ) -> Dict[str, Any]:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO nodes(node_id, name, hostname, version, mode, token_hash, token_prefix, tags, "
+                "created_at, last_seen_at, heartbeat_seconds, source_ip) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    node_id, name, hostname, version, mode, token_hash, token_prefix,
+                    json.dumps(tags, ensure_ascii=False), now, now, heartbeat_seconds, source_ip,
+                ),
+            )
+        record = self.get_node(node_id)
+        assert record is not None
+        return record
+
+    def list_nodes(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM nodes ORDER BY CASE WHEN revoked_at IS NOT NULL THEN 2 ELSE 0 END, "
+                "last_seen_at DESC, name COLLATE NOCASE"
+            ).fetchall()
+        return [self._node(row) for row in rows]
+
+    def get_node(self, node_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM nodes WHERE node_id = ?", (node_id,)).fetchone()
+        return self._node(row) if row else None
+
+    def get_node_by_token_hash(self, token_hash: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM nodes WHERE token_hash = ?", (token_hash,)).fetchone()
+        return self._node(row) if row else None
+
+    def touch_node(
+        self,
+        node_id: str,
+        *,
+        hostname: str,
+        version: str,
+        mode: str,
+        heartbeat_seconds: int,
+        source_ip: Optional[str],
+        summary: Dict[str, Any],
+        now: float,
+    ) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE nodes SET hostname=?, version=?, mode=?, heartbeat_seconds=?, source_ip=?, "
+                "last_summary=?, last_seen_at=? WHERE node_id=? AND revoked_at IS NULL",
+                (
+                    hostname, version, mode, heartbeat_seconds, source_ip,
+                    json.dumps(summary, ensure_ascii=False, separators=(",", ":")), now, node_id,
+                ),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_node(node_id)
+
+    def revoke_node(self, node_id: str, now: float) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE nodes SET revoked_at = ? WHERE node_id = ? AND revoked_at IS NULL",
+                (now, node_id),
+            )
+        return cur.rowcount > 0
+
+    def node_event_counts(self) -> Dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT node_id, COUNT(*) AS n FROM events WHERE node_id IS NOT NULL GROUP BY node_id"
+            ).fetchall()
+        return {str(row["node_id"]): int(row["n"]) for row in rows}
+
+    def node_alert_summary(self) -> Dict[str, Dict[str, int]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT node_id, status, COUNT(*) AS n FROM alerts WHERE node_id IS NOT NULL "
+                "GROUP BY node_id, status"
+            ).fetchall()
+        result: Dict[str, Dict[str, int]] = {}
+        for row in rows:
+            bucket = result.setdefault(str(row["node_id"]), {"open": 0, "acknowledged": 0, "resolved": 0})
+            bucket[str(row["status"])] = int(row["n"])
+        return result
+
+    def latest_event_id(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COALESCE(MAX(id), 0) AS n FROM events").fetchone()
+        return int(row["n"])
+
+    def receive_node_events(self, node_id: str, events: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Idempotently store edge events using each node's event watermark."""
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN")
+                node = self._conn.execute("SELECT * FROM nodes WHERE node_id = ?", (node_id,)).fetchone()
+                if node is None or node["revoked_at"] is not None:
+                    raise ValueError("节点不存在或已吊销")
+                last = int(node["last_event_id"] or 0)
+                accepted_ids: List[int] = []
+                duplicates = 0
+                for event in sorted(events, key=lambda item: int(item["node_event_id"])):
+                    edge_id = int(event["node_event_id"])
+                    if edge_id <= last:
+                        duplicates += 1
+                        continue
+                    cur = self._conn.execute(
+                        "INSERT INTO events(ts, layer, type, severity, ip, action, message, details, node_id, node_event_id) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            event["ts"], event["layer"], event["type"], event["severity"], event.get("ip"),
+                            event.get("action", ""), event["message"],
+                            json.dumps(event.get("details") or {}, ensure_ascii=False, separators=(",", ":")),
+                            node_id, edge_id,
+                        ),
+                    )
+                    center_event_id = int(cur.lastrowid)
+                    if _should_alert(event["type"], event["severity"]):
+                        self._upsert_alert_from_event(
+                            self._conn, center_event_id, event["ts"], event["layer"], event["type"],
+                            event["severity"], event["message"], event.get("ip"),
+                            event.get("details") or {}, node_id=node_id,
+                        )
+                    accepted_ids.append(center_event_id)
+                    last = edge_id
+                self._conn.execute("UPDATE nodes SET last_event_id = ? WHERE node_id = ?", (last, node_id))
+                self._conn.commit()
+                return {"accepted": len(accepted_ids), "duplicates": duplicates, "event_ids": accepted_ids}
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def apply_center_bans(self, entries: List[Dict[str, Any]], now: float) -> Dict[str, int]:
+        """Reconcile center-distributed bans without touching local manual/auto bans."""
+        target_ips = {entry["ip"] for entry in entries}
+        stats = {"added": 0, "refreshed": 0, "kept": 0, "removed": 0}
+        with self._lock, self._conn:
+            rows = self._conn.execute("SELECT * FROM bans").fetchall()
+            by_ip = {row["ip"]: row for row in rows}
+            for ip, row in by_ip.items():
+                if (
+                    row["source"] == "center"
+                    and row["revoked_at"] is None
+                    and row["expires_at"] > now
+                    and ip not in target_ips
+                ):
+                    self._conn.execute(
+                        "UPDATE bans SET expires_at = ?, revoked_reason = 'center_removed' WHERE ip = ?",
+                        (now, ip),
+                    )
+                    stats["removed"] += 1
+            for entry in entries:
+                ip = entry["ip"]
+                expires_at = float(entry["expires_at"])
+                row = by_ip.get(ip)
+                if row is not None and row["expires_at"] > now and row["revoked_at"] is None:
+                    if row["source"] in {"manual", "auto"}:
+                        stats["kept"] += 1
+                        continue
+                    if row["source"] == "center":
+                        self._conn.execute(
+                            "UPDATE bans SET reason=?, expires_at=? WHERE ip=?",
+                            (entry.get("reason", "中心策略封禁"), expires_at, ip),
+                        )
+                        stats["refreshed"] += 1
+                        continue
+                self._conn.execute(
+                    "INSERT INTO bans(ip, reason, source, issued_at, expires_at, revoked_at, revoked_reason) "
+                    "VALUES(?, ?, 'center', ?, ?, NULL, NULL) "
+                    "ON CONFLICT(ip) DO UPDATE SET reason=excluded.reason, source='center', "
+                    "issued_at=excluded.issued_at, expires_at=excluded.expires_at, revoked_at=NULL, revoked_reason=NULL",
+                    (ip, entry.get("reason", "中心策略封禁"), now, expires_at),
+                )
+                stats["added"] += 1
+        return stats
 
     def get_meta(self, key: str, default: Any = None) -> Any:
         with self._lock:

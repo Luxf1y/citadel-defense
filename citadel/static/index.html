@@ -81,6 +81,11 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
           <span>安全总览</span>
         </button>
+        <button class="nav-item" type="button" data-view="nodes" id="navNodes" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="1.7"/><rect x="3" y="14" width="18" height="6" rx="1.7"/><path d="M7 7h.01M7 17h.01M11 7h7M11 17h7"/></svg>
+          <span>节点管理</span>
+          <span class="nav-badge nav-badge-soft" id="navNodeBadge" hidden>0</span>
+        </button>
         <button class="nav-item" type="button" data-view="alerts">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9Z"/><path d="M10 21h4"/></svg>
           <span>告警处置</span>
@@ -127,6 +132,7 @@
           <span class="top-title" id="topTitle">安全总览</span>
         </div>
         <div class="topbar-actions">
+          <span class="role-pill" id="roleBadge" hidden>CENTER</span>
           <span class="env-pill" id="modeBadge">Demo</span>
           <span class="top-clock" id="liveClock"></span>
           <button class="btn btn-secondary btn-sm" id="syncTop" type="button">
@@ -152,6 +158,10 @@
               <p>实时掌握请求流量、封禁状态和待处理告警。</p>
             </div>
             <div class="page-actions">
+              <button class="node-summary-pill" id="nodeSummaryPill" type="button" data-goto="nodes" hidden>
+                <span class="status-dot"></span>
+                <span id="nodeSummaryText">0 / 0 节点在线</span>
+              </button>
               <span class="threat-pill calm" id="threatPill">正常</span>
             </div>
           </div>
@@ -179,7 +189,7 @@
             <article class="kpi-card">
               <div class="kpi-head"><span>生效封禁</span><span class="kpi-icon red"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/></svg></span></div>
               <strong class="kpi-value" id="kpiBans">0</strong>
-              <div class="kpi-label">当前封禁 IP</div>
+              <div class="kpi-label" id="kpiBansLabel">当前封禁 IP</div>
               <div class="kpi-sub" id="kpiBansSub">—</div>
             </article>
             <article class="kpi-card">
@@ -227,6 +237,74 @@
           </section>
         </section>
 
+        <!-- FLEET NODES -->
+        <section class="view" data-view-panel="nodes" aria-labelledby="nodesTitle" hidden>
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">FLEET</div>
+              <h1 id="nodesTitle">节点管理</h1>
+              <p>一个中心控制台管理多台 Citadel 边缘节点：查看心跳、汇总告警，并统一下发封禁、白名单与 WAF 规则。</p>
+            </div>
+            <div class="page-actions">
+              <button class="btn btn-secondary" type="button" id="nodesRefresh">刷新节点</button>
+            </div>
+          </div>
+          <div class="kpi-grid">
+            <article class="kpi-card">
+              <div class="kpi-head"><span>在线节点</span><span class="kpi-icon green"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="7" rx="1.5"/><rect x="4" y="14" width="16" height="7" rx="1.5"/><path d="M8 8h.01M8 17h.01"/></svg></span></div>
+              <strong class="kpi-value" id="nodeKpiOnline">0</strong>
+              <div class="kpi-label">在线节点</div>
+              <div class="kpi-sub" id="nodeKpiOnlineSub">共 0 个注册节点</div>
+            </article>
+            <article class="kpi-card">
+              <div class="kpi-head"><span>离线节点</span><span class="kpi-icon orange"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16M8 10v4M16 10v4"/></svg></span></div>
+              <strong class="kpi-value" id="nodeKpiOffline">0</strong>
+              <div class="kpi-label">离线或待心跳</div>
+              <div class="kpi-sub" id="nodeKpiOfflineSub">超时阈值 = 3 × 心跳间隔</div>
+            </article>
+            <article class="kpi-card">
+              <div class="kpi-head"><span>节点待处理告警</span><span class="kpi-icon red"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9Z"/><path d="M10 21h4"/></svg></span></div>
+              <strong class="kpi-value" id="nodeKpiAlerts">0</strong>
+              <div class="kpi-label">来自边缘节点</div>
+              <div class="kpi-sub" id="nodeKpiAlertsSub">中心负责确认、指派与解决</div>
+            </article>
+            <article class="kpi-card">
+              <div class="kpi-head"><span>策略版本</span><span class="kpi-icon blue"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10M8 4v6M16 14v6"/></svg></span></div>
+              <strong class="kpi-value" id="nodeKpiRevision">0</strong>
+              <div class="kpi-label">全局策略 revision</div>
+              <div class="kpi-sub" id="nodeKpiRevisionSub">节点心跳时自动拉取变更</div>
+            </article>
+          </div>
+          <div class="grid nodes-layout">
+            <section class="card table-card nodes-table-card">
+              <div class="card-head">
+                <div><h2>已注册节点</h2><p id="nodesSummaryText">等待节点心跳</p></div>
+                <span class="badge badge-blue" id="nodesOverallBadge">FLEET</span>
+              </div>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead><tr><th>节点</th><th>主机 / 版本</th><th>状态</th><th>最近心跳</th><th>节点本地态势</th><th>告警</th><th></th></tr></thead>
+                  <tbody id="nodesBody"></tbody>
+                </table>
+                <div class="empty-state" id="nodesEmpty" hidden>还没有节点接入。使用右侧指南把第一台边缘节点接入中心。</div>
+              </div>
+            </section>
+            <section class="card node-onboarding-card">
+              <div class="card-head"><div><h2>接入新节点</h2><p>节点只需能出站访问中心的 8787 端口。</p></div></div>
+              <div class="integration-body">
+                <div class="onboarding-steps">
+                  <div><span class="onboarding-num">01</span><div><strong>获取入网令牌</strong><p>在中心主机执行下面的命令，把输出粘贴到节点的 enrollment_token_file。</p></div></div>
+                  <div><span class="onboarding-num">02</span><div><strong>准备节点配置</strong><p>fleet.role 设为 node，center_url 指向中心控制台。</p></div></div>
+                  <div><span class="onboarding-num">03</span><div><strong>启动节点</strong><p>节点会入网、心跳、上报事件并拉取中心策略。</p></div></div>
+                </div>
+                <pre class="code-block" id="nodeEnrollSnippet"></pre>
+                <button class="btn btn-secondary btn-sm" type="button" id="copyNodeEnrollBtn">复制接入步骤</button>
+              </div>
+            </section>
+          </div>
+          <div class="callout-info"><strong>同步模型</strong><span>中心统一下发封禁名单、白名单与 WAF 规则包。节点本地网关继续执行业务流量防护；中心汇总事件和告警。节点离线时保留最后一份已应用策略，恢复后继续上报。</span></div>
+        </section>
+
         <!-- ALERTS -->
         <section class="view" data-view-panel="alerts" aria-labelledby="alertsTitle" hidden>
           <div class="page-head">
@@ -250,10 +328,14 @@
                   <option value="low">低危</option>
                 </select>
               </label>
+              <label class="select-wrap">
+                <span class="visually-hidden">按节点筛选</span>
+                <select id="alertNodeFilter"><option value="">全部节点</option></select>
+              </label>
             </div>
             <div class="table-scroll">
               <table class="data-table">
-                <thead><tr><th>级别</th><th>告警</th><th>来源</th><th>次数</th><th>最近发生</th><th>状态</th><th>负责人</th><th></th></tr></thead>
+                <thead><tr><th>级别</th><th>告警</th><th>节点</th><th>来源</th><th>次数</th><th>最近发生</th><th>状态</th><th>负责人</th><th></th></tr></thead>
                 <tbody id="alertsBody"></tbody>
               </table>
               <div class="empty-state" id="alertsEmpty" hidden>当前筛选条件下没有告警。</div>
@@ -277,6 +359,10 @@
                 <button class="filter-chip" type="button" data-event-filter="ingest">外部接入</button>
                 <button class="filter-chip" type="button" data-event-filter="system">系统</button>
               </div>
+              <label class="select-wrap">
+                <span class="visually-hidden">按节点筛选</span>
+                <select id="eventNodeFilter"><option value="">全部节点</option></select>
+              </label>
               <label class="search-box">
                 <span class="visually-hidden">搜索事件</span>
                 <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m16 16 5 5"/></svg>
@@ -285,7 +371,7 @@
             </div>
             <div class="table-scroll">
               <table class="data-table">
-                <thead><tr><th>时间</th><th>级别</th><th>来源</th><th>层</th><th>事件</th></tr></thead>
+                <thead><tr><th>时间</th><th>级别</th><th>来源</th><th>节点</th><th>层</th><th>事件</th></tr></thead>
                 <tbody id="eventsBody"></tbody>
               </table>
               <div class="empty-state" id="eventsEmpty" hidden>没有符合条件的日志。</div>

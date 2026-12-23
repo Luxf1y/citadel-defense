@@ -137,7 +137,10 @@ def test_health_and_prometheus_metrics(tmp_path) -> None:
         assert health["ok"] is True
         assert health["checks"]["database"] == "ok"
         metrics = service.metrics_text()
-        for metric in ["citadel_up 1", "citadel_active_bans", "citadel_alerts_open", "citadel_rules_total 12"]:
+        for metric in [
+            "citadel_up 1", "citadel_active_bans", "citadel_alerts_open", "citadel_rules_total 12",
+            "citadel_nodes_total 0", "citadel_policy_revision 0",
+        ]:
             assert metric in metrics
         assert "# TYPE citadel_requests_24h gauge" in metrics
     finally:

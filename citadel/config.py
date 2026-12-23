@@ -81,6 +81,22 @@ class EnforcementConfig:
 
 
 @dataclass
+class FleetConfig:
+    """Center / edge-node coordination. Standalone instances leave this disabled."""
+
+    role: str = "standalone"
+    center_url: Optional[str] = None
+    name: Optional[str] = None
+    enrollment_token: Optional[str] = None
+    enrollment_token_file: Optional[Path] = None
+    sync_seconds: int = 15
+    batch_size: int = 100
+    timeout_seconds: int = 10
+    verify_tls: bool = True
+    ca_file: Optional[Path] = None
+
+
+@dataclass
 class Config:
     mode: str
     root: Path
@@ -93,6 +109,7 @@ class Config:
     beacon: BeaconConfig
     enforcement: EnforcementConfig
     retention_days: int = 14
+    fleet: FleetConfig = field(default_factory=FleetConfig)
 
     @property
     def demo(self) -> bool:
@@ -109,6 +126,14 @@ class Config:
     @property
     def baseline_path(self) -> Path:
         return self.data_dir / "integrity_baseline.json"
+
+    @property
+    def node_credentials_path(self) -> Path:
+        return self.data_dir / "node_credentials.json"
+
+    @property
+    def enrollment_token_path(self) -> Path:
+        return self.data_dir / "node_enrollment_token"
 
     @property
     def manifest_location(self) -> str:
@@ -243,6 +268,58 @@ class Config:
         if enforcement.mode not in {"dry_run", "pf"}:
             raise ValueError("enforcement.mode must be dry_run or pf")
 
+        fleet_raw = dict(raw.get("fleet") or {})
+        fleet_role = str(fleet_raw.get("role", "standalone")).lower()
+        if fleet_role not in {"standalone", "center", "node"}:
+            raise ValueError("fleet.role must be standalone, center or node")
+        center_url = str(fleet_raw.get("center_url") or "").strip().rstrip("/") or None
+        if center_url:
+            parsed_center = urlparse(center_url)
+            if parsed_center.scheme not in {"http", "https"} or not parsed_center.hostname:
+                raise ValueError("fleet.center_url must be an http(s) URL")
+        enrollment_token = str(fleet_raw.get("enrollment_token") or "").strip() or None
+        enrollment_file_raw = fleet_raw.get("enrollment_token_file")
+        enrollment_token_file: Optional[Path] = None
+        if enrollment_file_raw:
+            enrollment_token_file = Path(enrollment_file_raw)
+            if not enrollment_token_file.is_absolute():
+                enrollment_token_file = root / enrollment_token_file
+        ca_file_raw = fleet_raw.get("ca_file")
+        ca_file: Optional[Path] = None
+        if ca_file_raw:
+            ca_file = Path(ca_file_raw)
+            if not ca_file.is_absolute():
+                ca_file = root / ca_file
+        try:
+            fleet_sync = int(fleet_raw.get("sync_seconds", 15))
+            fleet_batch = int(fleet_raw.get("batch_size", 100))
+            fleet_timeout = int(fleet_raw.get("timeout_seconds", 10))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("fleet numeric settings are invalid") from exc
+        if not 1 <= fleet_sync <= 3600:
+            raise ValueError("fleet.sync_seconds must be between 1 and 3600")
+        if not 1 <= fleet_batch <= 200:
+            raise ValueError("fleet.batch_size must be between 1 and 200")
+        if not 1 <= fleet_timeout <= 120:
+            raise ValueError("fleet.timeout_seconds must be between 1 and 120")
+        if fleet_role == "node":
+            if not center_url:
+                raise ValueError("fleet.role=node requires fleet.center_url")
+            if not enrollment_token and enrollment_token_file is None:
+                raise ValueError("fleet.role=node requires fleet.enrollment_token or fleet.enrollment_token_file")
+        fleet = FleetConfig(
+            role=fleet_role,
+            center_url=center_url,
+            name=str(fleet_raw.get("name") or "").strip() or None,
+            enrollment_token=enrollment_token,
+            enrollment_token_file=enrollment_token_file,
+            sync_seconds=fleet_sync,
+            batch_size=fleet_batch,
+            timeout_seconds=fleet_timeout,
+            verify_tls=bool(fleet_raw.get("verify_tls", True)),
+            ca_file=ca_file,
+        )
+
         return cls(
             mode=mode,
             root=root,
@@ -255,6 +332,7 @@ class Config:
             beacon=beacon,
             enforcement=enforcement,
             retention_days=int(raw.get("retention_days", 14)),
+            fleet=fleet,
         )
 
 

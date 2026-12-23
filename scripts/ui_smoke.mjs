@@ -109,13 +109,15 @@ try {
     alertRows: document.querySelectorAll('#alertsBody tr').length,
     eventRows: document.querySelectorAll('#eventsBody tr').length,
     chartSvg: Boolean(document.querySelector('#trafficChart svg')),
+    nodeRows: document.querySelectorAll('#nodesBody tr').length,
+    fleetRole: document.getElementById('roleBadge').hidden ? 'standalone' : document.getElementById('roleBadge').textContent.toLowerCase(),
     hash: location.hash,
     role: document.body.dataset.role || ''
   }))()`);
   await shot('overview-live.png');
   console.log(JSON.stringify({ step: 'overview', ...summary }));
 
-  const views = ['alerts', 'traffic', 'blocklist', 'policies', 'integrity', 'integrations'];
+  const views = ['nodes', 'alerts', 'traffic', 'blocklist', 'policies', 'integrity', 'integrations'];
   const visibility = [];
   for (const view of views) {
     await evaluate(`document.querySelector('.nav-item[data-view="${view}"]').click(); true`);
@@ -146,7 +148,7 @@ try {
   }
 
   console.log(JSON.stringify({ errors }, null, 2));
-  if (summary.appHidden || !summary.loginHidden || summary.navItems !== 7 || summary.pipelineItems !== 6
+  if (summary.appHidden || !summary.loginHidden || summary.navItems !== 8 || summary.pipelineItems !== 6
       || !summary.chartSvg || visibility.some((item) => !item.visible) || errors.length > 0) {
     process.exitCode = 1;
   } else {

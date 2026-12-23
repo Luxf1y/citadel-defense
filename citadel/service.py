@@ -4,6 +4,7 @@ import ipaddress
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -21,7 +22,7 @@ from .feeds import FeedBundle, FeedError, FeedFetcher
 from .integrity import IntegrityMonitor
 from .models import RequestView
 from .policy import BanPolicy, RiskTracker, TokenBucketLimiter
-from .rules import RuleSet, builtin_rules
+from .rules import RuleSet, builtin_rules, validate_sample_expectations
 from .store import Store
 from .util import SEVERITY_ORDER, iso_time
 
@@ -41,6 +42,19 @@ class Citadel:
         except OSError:
             pass
         self.started_at = clock()
+        self._center_allowlist: List[str] = []
+        self._center_policy_revision: Optional[int] = None
+        self._fleet_status: Dict[str, Any] = {
+            "role": config.fleet.role,
+            "state": "standalone" if config.fleet.role == "standalone" else (
+                "center" if config.fleet.role == "center" else "starting"
+            ),
+            "center_url": config.fleet.center_url,
+            "node_id": None,
+            "last_sync_at": None,
+            "last_error": None,
+            "policy_revision": None,
+        }
         self.store = Store(config.db_path)
         self.policy = BanPolicy(config.protection, demo=config.demo)
         self._config_allowlist = []
@@ -87,10 +101,16 @@ class Citadel:
             "applied": 0,
             "detail": "",
         }
+        self.enrollment_token: Optional[str] = None
+        if config.fleet.role == "center":
+            self.enrollment_token = self.ensure_enrollment_token()
+        elif config.fleet.role == "node":
+            self._restore_center_policy()
 
     def _refresh_policy_allowlist(self) -> None:
         networks = list(self._config_allowlist)
         networks.extend(entry["network"] for entry in self.store.list_allowlist_entries())
+        networks.extend(self._center_allowlist)
         parsed = []
         for value in networks:
             try:
@@ -98,6 +118,425 @@ class Citadel:
             except ValueError:
                 continue
         self.policy.allowlist = parsed
+
+    # ----------------------------------------------------------- fleet / center
+    def update_fleet_status(self, **fields: Any) -> None:
+        self._fleet_status.update(fields)
+
+    def ensure_enrollment_token(self, rotate: bool = False) -> str:
+        path = self.config.enrollment_token_path
+        token = ""
+        if not rotate:
+            try:
+                token = path.read_text(encoding="utf-8").strip()
+            except OSError:
+                token = ""
+        if rotate or len(token) < 24:
+            token = secrets.token_urlsafe(32)
+            path.write_text(token + "\n", encoding="utf-8")
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+        self.enrollment_token = token
+        return token
+
+    def check_enrollment_token(self, raw: str) -> bool:
+        return bool(self.enrollment_token and raw and hmac.compare_digest(raw, self.enrollment_token))
+
+    def authenticate_node_token(self, raw: str) -> Optional[Dict[str, Any]]:
+        if not raw or len(raw) > 256:
+            return None
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        record = self.store.get_node_by_token_hash(digest)
+        if record is None or record.get("revoked_at") is not None:
+            return None
+        return {
+            "kind": "node",
+            "id": record["node_id"],
+            "node_id": record["node_id"],
+            "name": record["name"],
+            "role": "node",
+            "prefix": record["prefix"],
+        }
+
+    def register_node(self, payload: Dict[str, Any], source_ip: Optional[str] = None) -> Dict[str, Any]:
+        name = " ".join(str(payload.get("name") or "").split())[:64]
+        if len(name) < 2:
+            raise ValueError("节点名称至少需要 2 个字符")
+        if any(node["name"].lower() == name.lower() for node in self.store.list_nodes()):
+            raise ValueError("节点名称已存在；请换一个名称，或先从中心移除旧节点记录")
+        hostname = str(payload.get("hostname") or "")[:255]
+        version = str(payload.get("version") or "")[:64]
+        mode = str(payload.get("mode") or "unknown")[:16]
+        raw_tags = payload.get("tags") or []
+        tags = []
+        if isinstance(raw_tags, list):
+            tags = [str(tag).strip()[:32] for tag in raw_tags[:10] if str(tag).strip()]
+        try:
+            heartbeat_seconds = int(payload.get("sync_seconds") or self.config.fleet.sync_seconds)
+        except (TypeError, ValueError):
+            heartbeat_seconds = self.config.fleet.sync_seconds
+        heartbeat_seconds = max(3, min(heartbeat_seconds, 600))
+        now = self.clock()
+        node_id = "nd_" + secrets.token_hex(6)
+        raw_token = "ct_node_" + secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        record = self.store.create_node(
+            node_id=node_id,
+            name=name,
+            hostname=hostname,
+            version=version,
+            mode=mode,
+            token_hash=token_hash,
+            token_prefix=raw_token[:12],
+            tags=tags,
+            heartbeat_seconds=heartbeat_seconds,
+            source_ip=source_ip,
+            now=now,
+        )
+        self._log(
+            "keep",
+            "node.enrolled",
+            "medium",
+            "节点已注册：%s" % name,
+            action="node.enroll",
+            details={
+                "node_id": node_id,
+                "hostname": hostname,
+                "version": version,
+                "source_ip": source_ip,
+            },
+            ts=now,
+        )
+        return {
+            "ok": True,
+            "node_id": node_id,
+            "node_token": raw_token,
+            "heartbeat_seconds": heartbeat_seconds,
+            "policy_revision": self.fleet_policy_revision(),
+            "center_time": iso_time(now),
+            "node": record,
+        }
+
+    def record_node_heartbeat(
+        self,
+        node_id: str,
+        payload: Dict[str, Any],
+        source_ip: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        node = self.store.get_node(node_id)
+        if node is None or node.get("revoked_at") is not None:
+            raise ValueError("节点不存在或已吊销")
+        summary = payload.get("summary") or {}
+        if not isinstance(summary, dict) or len(json.dumps(summary, ensure_ascii=False)) > 32768:
+            raise ValueError("heartbeat summary 必须是不超过 32 KB 的对象")
+        try:
+            heartbeat_seconds = int(payload.get("heartbeat_seconds") or self.config.fleet.sync_seconds)
+        except (TypeError, ValueError):
+            heartbeat_seconds = self.config.fleet.sync_seconds
+        heartbeat_seconds = max(3, min(heartbeat_seconds, 600))
+        now = self.clock()
+        updated = self.store.touch_node(
+            node_id,
+            hostname=str(payload.get("hostname") or "")[:255],
+            version=str(payload.get("version") or "")[:64],
+            mode=str(payload.get("mode") or "unknown")[:16],
+            heartbeat_seconds=heartbeat_seconds,
+            source_ip=source_ip,
+            summary=summary,
+            now=now,
+        )
+        if updated is None:
+            raise ValueError("节点不存在或已吊销")
+        return {
+            "ok": True,
+            "node_id": node_id,
+            "policy_revision": self.fleet_policy_revision(),
+            "server_time": iso_time(now),
+            "heartbeat_seconds": heartbeat_seconds,
+        }
+
+    def revoke_node(self, node_id: str) -> Dict[str, Any]:
+        node = self.store.get_node(node_id)
+        if node is None:
+            raise ValueError("节点不存在")
+        if node.get("revoked_at") is None and not self.store.revoke_node(node_id, self.clock()):
+            raise ValueError("无法吊销节点")
+        self._log(
+            "keep",
+            "node.revoked",
+            "medium",
+            "吊销节点：%s" % node["name"],
+            action="node.revoke",
+            details={"node_id": node_id, "name": node["name"]},
+        )
+        updated = self.store.get_node(node_id)
+        return updated or node
+
+    def list_nodes(self) -> List[Dict[str, Any]]:
+        now = self.clock()
+        event_counts = self.store.node_event_counts()
+        alert_counts = self.store.node_alert_summary()
+        result = []
+        for node in self.store.list_nodes():
+            heartbeat = max(3, int(node.get("heartbeat_seconds") or 15))
+            threshold = max(30, min(300, heartbeat * 3))
+            last_seen = node.get("last_seen_at")
+            if node.get("revoked_at") is not None:
+                state = "revoked"
+            elif last_seen is None:
+                state = "pending"
+            elif now - float(last_seen) <= threshold:
+                state = "online"
+            else:
+                state = "offline"
+            node["status"] = state
+            node["online"] = state == "online"
+            node["last_seen_age_seconds"] = max(0, int(now - float(last_seen))) if last_seen else None
+            node["event_count"] = event_counts.get(node["node_id"], 0)
+            node["alert_counts"] = alert_counts.get(
+                node["node_id"], {"open": 0, "acknowledged": 0, "resolved": 0}
+            )
+            result.append(node)
+        order = {"online": 0, "offline": 1, "pending": 2, "revoked": 3}
+        result.sort(key=lambda item: (order.get(item["status"], 9), item["name"].lower()))
+        return result
+
+    def fleet_summary(self) -> Dict[str, Any]:
+        nodes = self.list_nodes()
+        return {
+            "total": len(nodes),
+            "online": sum(1 for node in nodes if node["status"] == "online"),
+            "offline": sum(1 for node in nodes if node["status"] == "offline"),
+            "pending": sum(1 for node in nodes if node["status"] == "pending"),
+            "revoked": sum(1 for node in nodes if node["status"] == "revoked"),
+            "policy_revision": self.fleet_policy_revision(),
+        }
+
+    def fleet_policy_revision(self) -> int:
+        return int(self.store.get_meta("fleet_policy_revision", 0) or 0)
+
+    def _bump_fleet_policy(self) -> int:
+        revision = self.fleet_policy_revision() + 1
+        self.store.set_meta("fleet_policy_revision", revision)
+        return revision
+
+    def applied_center_policy_revision(self) -> Optional[int]:
+        return self._center_policy_revision
+
+    def fleet_policy_snapshot(self, known_revision: Optional[int] = None) -> Dict[str, Any]:
+        revision = self.fleet_policy_revision()
+        now = self.clock()
+        if known_revision is not None:
+            try:
+                if int(known_revision) == revision:
+                    return {
+                        "schema": 1,
+                        "revision": revision,
+                        "changed": False,
+                        "generated_at": iso_time(now),
+                    }
+            except (TypeError, ValueError):
+                pass
+        bans = [
+            {
+                "ip": ban["ip"],
+                "reason": ban["reason"],
+                "expires_at": ban["expires_at"],
+                "source": ban["source"],
+            }
+            for ban in self.store.active_bans(now=now)
+        ]
+        return {
+            "schema": 1,
+            "revision": revision,
+            "changed": True,
+            "generated_at": iso_time(now),
+            "source": "center",
+            "bans": bans,
+            "allowlist": [item["network"] for item in self.list_allowlist()],
+            "rule_pack": self.store.get_meta("custom_rule_pack"),
+            "rules_total": len(self.rules.rules),
+        }
+
+    def apply_center_policy(self, snapshot: Dict[str, Any], announce: bool = True) -> Dict[str, Any]:
+        if not isinstance(snapshot, dict) or snapshot.get("schema") != 1:
+            raise ValueError("中心策略格式无效")
+        try:
+            revision = int(snapshot["revision"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("中心策略缺少整数 revision") from exc
+        if self._center_policy_revision is not None:
+            if revision == self._center_policy_revision:
+                return {"ok": True, "status": "unchanged", "revision": revision}
+            if revision < self._center_policy_revision:
+                raise ValueError("拒绝中心策略降级")
+        now = self.clock()
+        bans_raw = snapshot.get("bans") or []
+        if not isinstance(bans_raw, list) or len(bans_raw) > 1000:
+            raise ValueError("中心策略 bans 无效或超过 1000 条")
+        entries = []
+        for item in bans_raw:
+            if not isinstance(item, dict):
+                raise ValueError("中心策略 bans 条目必须是对象")
+            try:
+                ip = str(ipaddress.ip_address(str(item["ip"])))
+                expires_at = float(item["expires_at"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("中心策略 bans 条目无效") from exc
+            if expires_at <= now:
+                continue
+            entries.append(
+                {
+                    "ip": ip,
+                    "expires_at": expires_at,
+                    "reason": str(item.get("reason") or "中心策略封禁")[:300],
+                }
+            )
+        networks: List[str] = []
+        for raw in snapshot.get("allowlist") or []:
+            try:
+                network = ipaddress.ip_network(str(raw), strict=False)
+            except ValueError as exc:
+                raise ValueError("中心策略 allowlist 包含非法网段") from exc
+            if network.prefixlen == 0:
+                raise ValueError("中心策略不允许全网白名单")
+            networks.append(str(network))
+        pack = snapshot.get("rule_pack")
+        try:
+            if pack is not None:
+                validate_sample_expectations(pack)
+                rules = RuleSet.from_custom_pack(pack)
+            else:
+                rules = RuleSet(builtin_rules())
+        except Exception as exc:
+            self._log(
+                "keep",
+                "fleet.policy_rejected",
+                "high",
+                "中心策略规则包被拒绝：%s" % str(exc)[:160],
+                action="reject",
+                details={"revision": revision, "error": str(exc)[:300]},
+                ts=now,
+            )
+            raise ValueError("中心策略规则包校验失败") from exc
+        stats = self.store.apply_center_bans(entries, now)
+        self._center_allowlist = networks
+        self._refresh_policy_allowlist()
+        self.rules = rules
+        self.engine.rules = rules
+        self._center_policy_revision = revision
+        self.store.set_meta("fleet_center_policy", snapshot)
+        self._fleet_status.update(policy_revision=revision, last_sync_at=iso_time(now))
+        self.sync_enforcement()
+        if announce:
+            self._log(
+                "keep",
+                "fleet.policy_applied",
+                "medium",
+                "中心策略 v%d 已应用：%d 条封禁，%d 个白名单，%d 条规则"
+                % (revision, len(entries), len(networks), len(rules.rules)),
+                action="policy.apply",
+                details={
+                    "revision": revision,
+                    "bans": stats,
+                    "allowlist": len(networks),
+                    "rules": len(rules.rules),
+                },
+                ts=now,
+            )
+        return {
+            "ok": True,
+            "status": "applied",
+            "revision": revision,
+            "bans": stats,
+            "allowlist": len(networks),
+            "rules": len(rules.rules),
+        }
+
+    def _restore_center_policy(self) -> None:
+        snapshot = self.store.get_meta("fleet_center_policy")
+        if not isinstance(snapshot, dict):
+            return
+        try:
+            self.apply_center_policy(snapshot, announce=False)
+        except Exception as exc:
+            self._fleet_status.update(state="policy_error", last_error=str(exc)[:240])
+
+    def node_heartbeat_summary(self) -> Dict[str, Any]:
+        overview = self.overview()
+        integrity = overview.get("integrity") or {}
+        enforcement = overview.get("enforcement") or {}
+        return {
+            "stats": overview.get("stats") or {},
+            "threat": overview.get("threat") or {},
+            "integrity": {
+                "status": integrity.get("status"),
+                "files": int(integrity.get("files", 0) or 0),
+            },
+            "enforcement": {
+                "mode": enforcement.get("mode"),
+                "label": enforcement.get("label"),
+                "kernel_blocking": enforcement.get("kernel_blocking"),
+            },
+            "uptime_seconds": max(0, int(self.clock() - self.started_at)),
+            "policy_revision": self._center_policy_revision,
+        }
+
+    def ingest_node_events(self, node_id: str, raw_events: Any) -> Dict[str, Any]:
+        if not isinstance(raw_events, list) or not 1 <= len(raw_events) <= 200:
+            raise ValueError("events 必须是 1–200 条对象的数组")
+        now = self.clock()
+        events: List[Dict[str, Any]] = []
+        for raw in raw_events:
+            if not isinstance(raw, dict):
+                raise ValueError("节点事件必须是对象")
+            try:
+                edge_id = int(raw["node_event_id"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("节点事件缺少 node_event_id") from exc
+            if edge_id <= 0:
+                raise ValueError("node_event_id 必须为正整数")
+            try:
+                ts = float(raw["ts"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("节点事件缺少 ts") from exc
+            if not math.isfinite(ts) or ts < 0 or ts > now + 86400:
+                raise ValueError("节点事件时间戳无效")
+            kind = str(raw.get("type") or "")
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,119}", kind):
+                raise ValueError("节点事件 type 无效")
+            severity = str(raw.get("severity") or "").lower()
+            if severity not in SEVERITY_ORDER:
+                raise ValueError("节点事件 severity 无效")
+            layer = str(raw.get("layer") or "system")
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,39}", layer):
+                layer = "system"
+            ip: Optional[str] = None
+            if raw.get("ip"):
+                try:
+                    ip = str(ipaddress.ip_address(str(raw["ip"])))
+                except ValueError as exc:
+                    raise ValueError("节点事件 IP 无效") from exc
+            details = raw.get("details") or {}
+            if not isinstance(details, dict) or len(json.dumps(details, ensure_ascii=False)) > 16384:
+                raise ValueError("节点事件 details 无效或超过 16 KB")
+            events.append(
+                {
+                    "node_event_id": edge_id,
+                    "ts": ts,
+                    "layer": layer,
+                    "type": kind,
+                    "severity": severity,
+                    "ip": ip,
+                    "action": str(raw.get("action") or "")[:40],
+                    "message": str(raw.get("message") or "节点事件")[:500],
+                    "details": details,
+                }
+            )
+        result = self.store.receive_node_events(node_id, events)
+        return {"ok": True, "node_id": node_id, **result}
 
     # ------------------------------------------------------------ auth / tokens
     def authenticate_token(self, raw: str) -> Optional[Dict[str, Any]]:
@@ -233,6 +672,7 @@ class Citadel:
             details={"network": canonical, "note": clean_note, "revoked_bans": revoked},
             ts=now,
         )
+        self._bump_fleet_policy()
         if revoked:
             self.sync_enforcement()
         return {"network": canonical, "note": clean_note, "revoked_bans": revoked}
@@ -257,13 +697,18 @@ class Citadel:
             details={"network": canonical},
             ts=self.clock(),
         )
+        self._bump_fleet_policy()
         return True
 
     # ------------------------------------------------------------------ alerts
     def list_alerts(
-        self, status: Optional[str] = None, severity: Optional[str] = None, limit: int = 200
+        self,
+        status: Optional[str] = None,
+        severity: Optional[str] = None,
+        limit: int = 200,
+        node_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        return self.store.list_alerts(status=status, severity=severity, limit=limit)
+        return self.store.list_alerts(status=status, severity=severity, limit=limit, node_id=node_id)
 
     def update_alert(
         self,
@@ -606,6 +1051,7 @@ class Citadel:
             },
             ts=now,
         )
+        self._bump_fleet_policy()
         self.sync_enforcement()
         return {
             "ok": True,
@@ -717,6 +1163,7 @@ class Citadel:
             },
             ts=now,
         )
+        self._bump_fleet_policy()
         result = self.sync_enforcement()
         ban = self.store.get_ban(address, now=now)
         if ban is not None:
@@ -744,6 +1191,7 @@ class Citadel:
             details={"reason": reason},
             ts=now,
         )
+        self._bump_fleet_policy()
         result = self.sync_enforcement()
         return {"ok": True, "ip": address, "enforcement": result.detail}
 
@@ -896,6 +1344,8 @@ class Citadel:
                 "protected": self.config.gateway.upstream or (str(self.config.gateway.demo_site) if self.config.gateway.demo_site else ""),
             },
             "beacon": {"enabled": bool(self.config.beacon.webhook_url)},
+            "fleet": dict(self._fleet_status),
+            "fleet_summary": self.fleet_summary(),
             "tokens": {"active": len([item for item in tokens if item["active"]]), "total": len(tokens)},
             "token_configured": True,
         }
@@ -907,8 +1357,9 @@ class Citadel:
         layer: Optional[str] = None,
         min_severity: Optional[str] = None,
         types: Optional[List[str]] = None,
+        node_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        items = self.store.list_events(limit=500, ip=ip, types=types)
+        items = self.store.list_events(limit=500, ip=ip, types=types, node_id=node_id)
         if layer:
             items = [item for item in items if item["layer"] == layer]
         if min_severity:
@@ -928,17 +1379,21 @@ class Citadel:
             database = "error"
         feed = self.store.last_feed()
         alert_summary = self.store.alert_summary()
+        fleet_summary = self.fleet_summary()
         return {
             "ok": database == "ok",
             "name": "citadel-control",
             "version": __version__,
             "mode": self.config.mode,
+            "fleet_role": self.config.fleet.role,
             "uptime_seconds": int(now - self.started_at),
             "checks": {
                 "database": database,
                 "enforcement": self.enforcer.mode,
                 "feed": "ok" if feed else ("pending" if self.config.feeds.enabled else "disabled"),
                 "active_alerts": alert_summary["active"],
+                "nodes_online": fleet_summary["online"],
+                "nodes_total": fleet_summary["total"],
             },
         }
 
@@ -957,6 +1412,7 @@ class Citadel:
         alerts = self.store.alert_summary()
         feed = self.store.last_feed()
         integrity = self.integrity.status()
+        fleet_summary = self.fleet_summary()
         metrics = [
             ("citadel_up", 1, "Whether the control plane is up"),
             ("citadel_requests_24h", stats_counts["requests_24h"], "HTTP requests processed in the last 24h"),
@@ -971,6 +1427,11 @@ class Citadel:
             ("citadel_feed_version", feed["version"] if feed else 0, "Applied intelligence feed version"),
             ("citadel_integrity_files", int(integrity.get("files", 0) or 0), "Files tracked by integrity baseline"),
             ("citadel_integrity_changed", 1 if integrity.get("status") == "changed" else 0, "Integrity changes detected"),
+            ("citadel_nodes_total", fleet_summary["total"], "Registered edge nodes"),
+            ("citadel_nodes_online", fleet_summary["online"], "Edge nodes with fresh heartbeats"),
+            ("citadel_nodes_offline", fleet_summary["offline"] + fleet_summary["pending"], "Edge nodes offline or waiting for heartbeat"),
+            ("citadel_nodes_revoked", fleet_summary["revoked"], "Revoked edge nodes"),
+            ("citadel_policy_revision", fleet_summary["policy_revision"], "Current center policy revision"),
         ]
         lines = []
         for name, value, help_text in metrics:

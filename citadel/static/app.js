@@ -5,6 +5,7 @@ const POLL_MS = 12000;
 
 const VIEW_META = {
   overview: { title: '安全总览' },
+  nodes: { title: '节点管理' },
   alerts: { title: '告警处置' },
   traffic: { title: '流量日志' },
   blocklist: { title: '封禁名单' },
@@ -18,11 +19,12 @@ const SEV_ORDER = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
 const SEV_LABEL = { critical: '严重', high: '高危', medium: '中危', low: '低危', info: '信息' };
 const STATUS_LABEL = { open: '待处理', acknowledged: '已确认', resolved: '已解决' };
 const ROLE_LABEL = { admin: '管理员', analyst: '分析员', viewer: '只读', ingest: '数据接入' };
+const NODE_STATUS_LABEL = { online: '在线', offline: '离线', pending: '等待心跳', revoked: '已吊销' };
 const LAYER_LABEL = {
   outer_wall: '边界防护', moat: '速率限制', barbican: '诱饵检测', inner_wall: '文件完整性',
   beacon: '告警通知', keep: '策略与情报', ingest: '外部接入',
 };
-const SOURCE_LABEL = { auto: '自动封禁', manual: '手动封禁', threat_feed: '情报封禁', config: '配置文件', dashboard: '控制台' };
+const SOURCE_LABEL = { auto: '自动封禁', manual: '手动封禁', threat_feed: '情报封禁', center: '中心下发', config: '配置文件', dashboard: '控制台' };
 const EVENT_LABEL = {
   'request.allowed': '请求放行', 'request.blocked': 'WAF 拦截', 'request.throttled': '速率限制', 'request.deceived': '诱饵响应',
   'ban.auto': '自动封禁', 'ban.manual': '手动封禁', 'ban.revoked': '解除封禁', 'feed.applied': '情报已应用', 'feed.rejected': '情报被拒绝',
@@ -30,6 +32,9 @@ const EVENT_LABEL = {
   'alert.updated': '告警状态更新', 'token.created': '创建 API 令牌', 'token.revoked': '吊销 API 令牌',
   'allowlist.added': '新增白名单', 'allowlist.removed': '移除白名单', 'system.enforcement_error': '系统封禁失败',
   'beacon.sent': 'Webhook 已送达', 'beacon.failed': 'Webhook 发送失败', 'upstream.error': '上游不可用',
+  'fleet.enrolled': '节点入网', 'fleet.connected': '节点已连接', 'fleet.sync_error': '节点中心同步失败',
+  'fleet.policy_applied': '中心策略已应用', 'fleet.policy_rejected': '中心策略被拒',
+  'node.enrolled': '节点注册', 'node.revoked': '节点吊销', 'node.heartbeat': '节点心跳',
 };
 
 const state = {
@@ -45,10 +50,14 @@ const state = {
   feed: null,
   integrity: null,
   tokens: [],
+  nodes: [],
+  nodeSummary: null,
   alertFilter: 'open',
   alertSeverity: '',
+  alertNode: '',
   eventFilter: 'all',
   eventSearch: '',
+  eventNode: '',
   banFilter: 'active',
   banSearch: '',
   selectedAlertId: null,
@@ -273,7 +282,7 @@ async function doRefresh() {
   if (!state.token || !state.me) return;
   const paths = [
     '/api/overview', '/api/events?limit=250', '/api/alerts?limit=300', '/api/bans',
-    '/api/allowlist', '/api/feed', '/api/integrity',
+    '/api/allowlist', '/api/feed', '/api/integrity', '/api/nodes',
   ];
   const results = await Promise.all(paths.map((path) => api(path)));
   if (!state.token) return;
@@ -285,6 +294,8 @@ async function doRefresh() {
   state.allowlist = results[4].allowlist || [];
   state.feed = results[5];
   state.integrity = results[6];
+  state.nodes = results[7].nodes || [];
+  state.nodeSummary = results[7].summary || null;
   if (state.me.permissions && state.me.permissions.admin) {
     const tokenData = await api('/api/tokens');
     state.tokens = tokenData.tokens || [];
@@ -297,6 +308,7 @@ async function doRefresh() {
 function renderAll() {
   renderChrome();
   renderOverview();
+  renderNodes();
   renderAlerts();
   renderTraffic();
   renderBans();
@@ -325,9 +337,37 @@ function renderChrome() {
   mode.textContent = o.demo ? 'DEMO' : 'PRODUCTION';
   mode.className = `env-pill${o.demo ? '' : ' production'}`;
   $('#sideVersion').textContent = `v${o.version || '—'}`;
-  $('#systemStatusText').textContent = o.demo ? 'DEMO 模式 · 运行正常' : '核心组件运行正常';
-  $('#workspaceName').textContent = o.demo ? '演示工作区' : '生产工作区';
+  const fleet = o.fleet || {};
+  const fleetRole = fleet.role || 'standalone';
+  const nodeSummary = state.nodeSummary || o.fleet_summary || {};
+  let workspaceName = o.demo ? '演示工作区' : '生产工作区';
+  let systemStatus = o.demo ? 'DEMO 模式 · 运行正常' : '核心组件运行正常';
+  if (fleetRole === 'center') {
+    workspaceName = '中心控制台';
+    systemStatus = `${fmtInt(nodeSummary.online)} / ${fmtInt(nodeSummary.total)} 节点在线`;
+  } else if (fleetRole === 'node') {
+    workspaceName = '边缘节点';
+    systemStatus = fleet.state === 'connected' ? '节点已连接中心' : (fleet.state === 'starting' ? '正在连接中心' : '中心连接异常');
+  }
+  $('#systemStatusText').textContent = systemStatus;
+  $('#workspaceName').textContent = workspaceName;
+  const roleBadge = $('#roleBadge');
+  roleBadge.hidden = fleetRole === 'standalone';
+  roleBadge.textContent = fleetRole === 'center' ? 'CENTER' : (fleetRole === 'node' ? 'NODE' : 'STANDALONE');
+  roleBadge.className = `role-pill ${fleetRole}`;
+  const navNodes = $('#navNodes');
+  if (navNodes) navNodes.hidden = fleetRole !== 'center';
+  const nodeBadge = $('#navNodeBadge');
+  nodeBadge.hidden = fleetRole !== 'center' || !nodeSummary.total;
+  nodeBadge.textContent = `${fmtInt(nodeSummary.online)}/${fmtInt(nodeSummary.total)}`;
+  const nodePill = $('#nodeSummaryPill');
+  nodePill.hidden = fleetRole !== 'center';
+  nodePill.className = `node-summary-pill${nodeSummary.offline || nodeSummary.pending ? ' warn' : ''}`;
+  $('#nodeSummaryText').textContent = `${fmtInt(nodeSummary.online)} / ${fmtInt(nodeSummary.total)} 节点在线`;
   $('#demoNotice').hidden = !o.demo;
+  if (o.demo && fleetRole === 'center') {
+    $('#demoNoticeText').textContent = '演示模式：中心控制台不直接代理业务流量，节点接入后会在总览中汇总。';
+  }
   const sync = $('#syncTop');
   sync.disabled = !(me && me.permissions && me.permissions.admin);
   sync.title = sync.disabled ? '需要管理员令牌' : '同步并验签威胁情报';
@@ -347,7 +387,11 @@ function renderOverview() {
   const ratio = s.requests_24h ? Math.round((s.blocked_24h / s.requests_24h) * 100) : 0;
   $('#kpiBlockedSub').textContent = s.requests_24h ? `占全部请求 ${ratio}%` : '近 24 小时暂无请求';
   $('#kpiBans').textContent = fmtInt(s.active_bans);
-  $('#kpiBansSub').textContent = `24h 自动封禁 ${fmtInt(s.auto_bans_24h)} 次`;
+  const fleetRole = (o.fleet && o.fleet.role) || 'standalone';
+  $('#kpiBansLabel').textContent = fleetRole === 'center' ? '中央策略封禁' : '当前封禁 IP';
+  $('#kpiBansSub').textContent = fleetRole === 'center'
+    ? `节点本地封禁另计 · 24h 自动封禁 ${fmtInt(s.auto_bans_24h)} 次`
+    : `24h 自动封禁 ${fmtInt(s.auto_bans_24h)} 次`;
   $('#kpiAlerts').textContent = fmtInt(s.open_alerts);
   $('#kpiAlertsSub').textContent = `已确认 ${fmtInt(s.acknowledged_alerts)} · 高危事件 ${fmtInt(s.high_events_24h)}`;
 
@@ -412,18 +456,34 @@ function renderHealth(o) {
   const preflight = enf.preflight || {};
   const feed = o.feed || {};
   const integ = o.integrity || {};
+  const role = (o.fleet && o.fleet.role) || 'standalone';
   const integrityState = integ.status || 'pending';
   const feedState = !feed.enabled ? 'warn' : (feed.last ? 'ok' : 'warn');
   const integrityOk = integrityState === 'clean' || integrityState === 'baseline';
   const integrityWarn = integrityState === 'disabled' || integrityState === 'not_configured' || integrityState === 'pending';
-  const rows = [
-    ['Gateway', o.demo ? '内置演示站点' : (o.urls && o.urls.protected) || '上游已配置', 'ok', '在线'],
-    ['Policy engine', `${fmtInt(feed.rules_total)} 条 WAF 规则生效`, 'ok', '运行中'],
-    ['Intelligence', feed.last ? `情报 v${feed.last.version} 已验签` : (feed.enabled ? '等待首次同步' : '情报订阅未启用'), feedState, feedState === 'ok' ? '正常' : '关注'],
-    ['File integrity', `${fmtInt(integ.files)} 个文件受保护`, integrityOk ? 'ok' : (integrityWarn ? 'warn' : 'error'), integrityOk ? '正常' : (integrityState === 'changed' ? '异常' : '待配置')],
-    ['Enforcement', enf.label || enf.mode || '网关层', preflight.ok ? 'ok' : 'warn', preflight.ok ? '运行中' : '待检查'],
-    ['Alerting', o.beacon && o.beacon.enabled ? 'Webhook 已配置' : '站内告警队列', 'ok', '就绪'],
-  ];
+  let rows;
+  if (role === 'center') {
+    const fleet = o.fleet_summary || {};
+    const online = Number(fleet.online || 0);
+    const total = Number(fleet.total || 0);
+    const problem = total === 0 || Number(fleet.offline || 0) > 0 || Number(fleet.pending || 0) > 0;
+    rows = [
+      ['Edge gateways', `${fmtInt(online)} / ${fmtInt(total)} 节点在线`, problem ? 'warn' : 'ok', problem ? '关注' : '在线'],
+      ['Policy engine', `${fmtInt(feed.rules_total)} 条 WAF 规则可下发`, 'ok', '运行中'],
+      ['Intelligence', feed.last ? `情报 v${feed.last.version} 已验签` : (feed.enabled ? '等待首次同步' : '情报订阅未启用'), feedState, feedState === 'ok' ? '正常' : '关注'],
+      ['Policy dispatch', `全局策略 revision ${fmtInt(fleet.policy_revision)}`, 'ok', '可下发'],
+      ['Alerting', o.beacon && o.beacon.enabled ? 'Webhook 已配置' : '站内告警队列', 'ok', '就绪'],
+    ];
+  } else {
+    rows = [
+      ['Gateway', o.demo ? '内置演示站点' : (o.urls && o.urls.protected) || '上游已配置', 'ok', '在线'],
+      ['Policy engine', `${fmtInt(feed.rules_total)} 条 WAF 规则生效`, 'ok', '运行中'],
+      ['Intelligence', feed.last ? `情报 v${feed.last.version} 已验签` : (feed.enabled ? '等待首次同步' : '情报订阅未启用'), feedState, feedState === 'ok' ? '正常' : '关注'],
+      ['File integrity', `${fmtInt(integ.files)} 个文件受保护`, integrityOk ? 'ok' : (integrityWarn ? 'warn' : 'error'), integrityOk ? '正常' : (integrityState === 'changed' ? '异常' : '待配置')],
+      ['Enforcement', enf.label || enf.mode || '网关层', preflight.ok ? 'ok' : 'warn', preflight.ok ? '运行中' : '待检查'],
+      ['Alerting', o.beacon && o.beacon.enabled ? 'Webhook 已配置' : '站内告警队列', 'ok', '就绪'],
+    ];
+  }
   $('#healthList').innerHTML = rows.map(([name, detail, tone, stateLabel]) => `
     <div class="health-item">
       <span class="health-dot ${tone === 'ok' ? '' : tone}"></span>
@@ -485,6 +545,95 @@ function renderPipeline(o) {
     </div>`).join('');
 }
 
+function nodeLabel(nodeId) {
+  if (!nodeId) return '中心';
+  const node = state.nodes.find((item) => item.node_id === nodeId);
+  return node ? node.name : nodeId;
+}
+
+function nodeStatusBadge(status) {
+  const tone = { online: 'green', offline: 'amber', pending: 'blue', revoked: 'neutral' }[status] || 'neutral';
+  return `<span class="badge badge-${tone}">${esc(NODE_STATUS_LABEL[status] || status)}</span>`;
+}
+
+function updateNodeSelect(select, value) {
+  if (!select) return;
+  const signature = state.nodes.map((node) => `${node.node_id}:${node.name}:${node.status}`).join('|');
+  if (select.dataset.signature !== signature) {
+    select.innerHTML = '<option value="">全部节点</option>' + state.nodes.map((node) => (
+      `<option value="${esc(node.node_id)}">${esc(node.name)} · ${esc(NODE_STATUS_LABEL[node.status] || node.status)}</option>`
+    )).join('');
+    select.dataset.signature = signature;
+  }
+  if (select.value !== value) select.value = value;
+}
+
+function renderNodes() {
+  const nodes = state.nodes || [];
+  const summary = state.nodeSummary || (state.overview && state.overview.fleet_summary) || {};
+  const ids = new Set(nodes.map((node) => node.node_id));
+  if (state.alertNode && !ids.has(state.alertNode)) state.alertNode = '';
+  if (state.eventNode && !ids.has(state.eventNode)) state.eventNode = '';
+  updateNodeSelect($('#alertNodeFilter'), state.alertNode);
+  updateNodeSelect($('#eventNodeFilter'), state.eventNode);
+
+  const online = Number(summary.online || 0);
+  const total = Number(summary.total || 0);
+  const offline = Number(summary.offline || 0);
+  const pending = Number(summary.pending || 0);
+  const revoked = Number(summary.revoked || 0);
+  const nodeAlerts = nodes.reduce((sum, node) => sum + Number((node.alert_counts && node.alert_counts.open) || 0), 0);
+  $('#nodeKpiOnline').textContent = fmtInt(online);
+  $('#nodeKpiOnlineSub').textContent = `共 ${fmtInt(total)} 个注册节点 · 策略 revision ${fmtInt(summary.policy_revision)}`;
+  $('#nodeKpiOffline').textContent = fmtInt(offline + pending);
+  $('#nodeKpiOfflineSub').textContent = `离线 ${fmtInt(offline)} · 待心跳 ${fmtInt(pending)} · 已吊销 ${fmtInt(revoked)}`;
+  $('#nodeKpiAlerts').textContent = fmtInt(nodeAlerts);
+  $('#nodeKpiAlertsSub').textContent = nodeAlerts ? '中心负责确认、指派与解决' : '边缘节点当前没有待处理告警';
+  $('#nodeKpiRevision').textContent = fmtInt(summary.policy_revision);
+  $('#nodeKpiRevisionSub').textContent = '节点心跳时自动拉取变更';
+  $('#nodesSummaryText').textContent = total
+    ? `${fmtInt(online)} 在线 · ${fmtInt(offline)} 离线 · ${fmtInt(pending)} 等待心跳 · ${fmtInt(revoked)} 已吊销`
+    : '等待节点心跳';
+  const overall = $('#nodesOverallBadge');
+  overall.textContent = total ? `${online}/${total} ONLINE` : 'NO NODES';
+  overall.className = `badge ${total && online === total ? 'badge-green' : 'badge-amber'}`;
+  $('#nodesBody').innerHTML = nodes.map((node) => {
+    const summaryData = node.last_summary || {};
+    const stats = summaryData.stats || {};
+    const counts = node.alert_counts || {};
+    const onlineDot = node.status === 'online' ? '' : (node.status === 'revoked' ? 'error' : 'warn');
+    return `
+      <tr>
+        <td><span class="node-name"><span class="status-dot ${onlineDot}"></span>${esc(node.name)}</span><span class="cell-sub">${esc(node.node_id)} · ${esc(node.source_ip || '—')}</span></td>
+        <td>${esc(node.hostname || '—')}<span class="cell-sub">v${esc(node.version || '—')} · ${esc(node.mode || '—')}</span></td>
+        <td>${nodeStatusBadge(node.status)}</td>
+        <td class="cell-time">${esc(node.last_seen_at ? ago(node.last_seen_at) : '尚未心跳')}<small>${esc(node.last_seen_at ? fmtDateTime(node.last_seen_at) : '')}</small></td>
+        <td><span class="node-telemetry">请求 <strong>${fmtInt(stats.requests_24h)}</strong> · 拦截 <strong>${fmtInt(stats.blocked_24h)}</strong> · 封禁 <strong>${fmtInt(stats.active_bans)}</strong></span><span class="cell-sub">已上报 ${fmtInt(node.event_count)} 条事件</span></td>
+        <td><span class="badge ${Number(counts.open || 0) > 0 ? 'badge-red' : 'badge-neutral'}">${fmtInt(counts.open || 0)} 待处理</span></td>
+        <td class="align-right">${node.status === 'revoked' ? '<span class="cell-muted">已吊销</span>' : `<button class="btn btn-danger-soft btn-xs admin-only" type="button" data-node-revoke="${esc(node.node_id)}">吊销</button>`}</td>
+      </tr>`;
+  }).join('');
+  $('#nodesEmpty').hidden = nodes.length > 0;
+  if ($('#nodeEnrollSnippet')) {
+    $('#nodeEnrollSnippet').textContent = [
+      '# 1) 在中心主机读取节点入网令牌',
+      '.venv/bin/python -m citadel node-enrollment-token --config config.center.json',
+      '',
+      '# 2) 在边缘节点 config.node.json 中加入',
+      '"fleet": {',
+      '  "role": "node",',
+      `  "center_url": "${window.location.origin}",`,
+      '  "name": "edge-01",',
+      '  "enrollment_token_file": "/etc/citadel/enrollment_token",',
+      '  "sync_seconds": 10',
+      '}',
+      '',
+      '# 3) 启动边缘节点',
+      '.venv/bin/python -m citadel serve --config config.node.json',
+    ].join('\n');
+  }
+}
+
 function renderAlerts() {
   const summary = state.alertSummary || { by_status: { open: 0, acknowledged: 0, resolved: 0 } };
   const statuses = summary.by_status || {};
@@ -498,12 +647,14 @@ function renderAlerts() {
   if (select.value !== state.alertSeverity) select.value = state.alertSeverity;
 
   const filtered = state.alerts.filter((item) => (state.alertFilter === 'all' || item.status === state.alertFilter)
-    && (!state.alertSeverity || item.severity === state.alertSeverity));
+    && (!state.alertSeverity || item.severity === state.alertSeverity)
+    && (!state.alertNode || item.node_id === state.alertNode));
   const body = $('#alertsBody');
   body.innerHTML = filtered.map((item) => `
     <tr>
       <td>${sevBadge(item.severity)}</td>
       <td><button class="link-btn" type="button" data-open-alert="${item.id}">${esc(item.title)}</button><span class="cell-sub">${esc(item.type)}</span></td>
+      <td>${item.node_id ? `<span class="node-chip">${esc(nodeLabel(item.node_id))}</span>` : '<span class="cell-muted">中心</span>'}</td>
       <td class="cell-ip">${esc(item.ip || '—')}</td>
       <td>×${fmtInt(item.occurrences)}</td>
       <td class="cell-time">${esc(ago(item.last_seen))}<small>${esc(fmtDateTime(item.last_seen))}</small></td>
@@ -522,9 +673,10 @@ function eventMatches(event) {
   if (filter === 'ban' && !type.startsWith('ban.')) return false;
   if (filter === 'ingest' && !type.startsWith('ingest.')) return false;
   if (filter === 'system' && (type.startsWith('request.') || type.startsWith('ban.') || type.startsWith('ingest.'))) return false;
+  if (state.eventNode && event.node_id !== state.eventNode) return false;
   const needle = state.eventSearch.trim().toLowerCase();
   if (!needle) return true;
-  const haystack = [event.ip, event.message, event.type, event.layer, event.severity, layerLabel(event.layer)].join(' ').toLowerCase();
+  const haystack = [event.ip, event.message, event.type, event.layer, event.severity, layerLabel(event.layer), nodeLabel(event.node_id)].join(' ').toLowerCase();
   return haystack.includes(needle);
 }
 
@@ -544,6 +696,7 @@ function renderTraffic() {
         <td class="cell-time">${esc(fmtDateTime(event.ts))}<small>${esc(ago(event.ts))}</small></td>
         <td>${sevBadge(event.severity)}</td>
         <td class="cell-ip">${esc(event.ip || '—')}</td>
+        <td>${event.node_id ? `<span class="node-chip">${esc(nodeLabel(event.node_id))}</span>` : '<span class="cell-muted">中心</span>'}</td>
         <td class="layer-label">${esc(layerLabel(event.layer))}</td>
         <td><div class="event-message">${esc(event.message)}</div><div class="cell-sub">${esc(EVENT_LABEL[event.type] || event.type)}${rules.length ? ' ·' : ''}${chips ? ` <span class="rule-chips">${chips}</span>` : ''}</div></td>
       </tr>`;
@@ -669,7 +822,8 @@ function renderIntegrations() {
     </tr>`).join('');
   $('#tokensEmpty').hidden = tokens.length > 0;
   const demoTools = $('#demoTools');
-  if (demoTools) demoTools.hidden = !(state.overview && state.overview.demo);
+  const fleetRole = (state.overview && state.overview.fleet && state.overview.fleet.role) || 'standalone';
+  if (demoTools) demoTools.hidden = !(state.overview && state.overview.demo) || fleetRole === 'center';
 }
 
 function findAlert(id) {
@@ -823,6 +977,19 @@ async function handleTokenRevoke(id) {
   }
 }
 
+async function handleNodeRevoke(nodeId) {
+  const node = state.nodes.find((item) => item.node_id === nodeId);
+  const name = node ? node.name : nodeId;
+  if (!window.confirm(`确认吊销节点「${name}」？吊销后该节点令牌立即失效，节点不再能心跳或上报。`)) return;
+  try {
+    await api('/api/nodes/revoke', { method: 'POST', body: { node_id: nodeId } });
+    toast(`已吊销节点 ${name}`);
+    await refresh();
+  } catch (err) {
+    if (!(err instanceof AuthError)) toast(err.message, true);
+  }
+}
+
 async function handleDrill(button, kind) {
   button.disabled = true;
   const result = $('#drillResult');
@@ -888,6 +1055,8 @@ function bindEvents() {
     if (removeAllow) { handleAllowlistRemove(removeAllow.dataset.allowlistRemove); return; }
     const revoke = event.target.closest('[data-token-revoke]');
     if (revoke) { handleTokenRevoke(revoke.dataset.tokenRevoke); return; }
+    const nodeRevoke = event.target.closest('[data-node-revoke]');
+    if (nodeRevoke) { handleNodeRevoke(nodeRevoke.dataset.nodeRevoke); return; }
     const drill = event.target.closest('[data-drill]');
     if (drill) { handleDrill(drill, drill.dataset.drill); return; }
     if (event.target.id === 'alertDrawerBackdrop') closeAlertDrawer();
@@ -899,6 +1068,14 @@ function bindEvents() {
     state.alertSeverity = event.target.value;
     renderAlerts();
   });
+  $('#alertNodeFilter').addEventListener('change', (event) => {
+    state.alertNode = event.target.value;
+    renderAlerts();
+  });
+  $('#eventNodeFilter').addEventListener('change', (event) => {
+    state.eventNode = event.target.value;
+    renderTraffic();
+  });
   $('#eventSearch').addEventListener('input', (event) => {
     state.eventSearch = event.target.value;
     renderTraffic();
@@ -908,6 +1085,7 @@ function bindEvents() {
     renderBans();
   });
   $('#eventsRefresh').addEventListener('click', () => refresh().then(() => toast('日志已刷新')));
+  $('#nodesRefresh').addEventListener('click', () => refresh().then(() => toast('节点状态已刷新')));
   $('#syncTop').addEventListener('click', () => syncIntelligence($('#syncTop')));
   $('#syncIntelBtn').addEventListener('click', () => syncIntelligence($('#syncIntelBtn')));
   $('#integrityCheckBtn').addEventListener('click', async (event) => {
@@ -969,6 +1147,7 @@ function bindEvents() {
 
   $('#copyTokenBtn').addEventListener('click', () => copyText($('#generatedToken').value, '新令牌已复制'));
   $('#copyIngestBtn').addEventListener('click', () => copyText($('#ingestSnippet').textContent, '事件接入示例已复制'));
+  $('#copyNodeEnrollBtn').addEventListener('click', () => copyText($('#nodeEnrollSnippet').textContent, '节点接入步骤已复制'));
 
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && !$('#alertDrawerBackdrop').hidden) closeAlertDrawer();
