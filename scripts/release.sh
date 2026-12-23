@@ -115,5 +115,7 @@ if [[ -n "$PROXY_TO_USE" ]]; then
 fi
 export NO_PROXY="${NO_PROXY:+$NO_PROXY,}localhost,127.0.0.1,::1"
 export no_proxy="$NO_PROXY"
-git -c http.version=HTTP/1.1 push --atomic origin main "refs/tags/v$NEW"
+# Large pushes over HTTP/2 can lose their Authorization header on the POST.
+# Use HTTP/1.1 and a large post buffer so the push stays in one authenticated request.
+git -c http.version=HTTP/1.1 -c http.postBuffer=524288000 push --atomic origin main "refs/tags/v$NEW"
 echo "已发布 v$NEW: $(git remote get-url origin)"

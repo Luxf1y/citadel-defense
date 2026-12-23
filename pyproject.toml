@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "citadel-defense"
-version = "0.1.1"
+version = "0.2.0"
 description = "A deployable local security operations gateway with WAF, auto-ban, signed threat intel, alert triage and scoped API access."
 readme = "README.md"
 requires-python = ">=3.9"
