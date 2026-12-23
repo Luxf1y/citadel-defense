@@ -4,7 +4,7 @@
 
 ## 标准流程
 
-正常改代码、跑测试之后，在项目根目录：
+正常改代码、跑测试，并把这一版的功能改动先正常提交到 `main` 之后，在项目根目录：
 
 ```bash
 ./scripts/release.sh patch "修复了某个问题"
@@ -24,6 +24,8 @@
 3. `git add -A`、`git commit`；
 4. 创建 annotated tag：`vX.Y.Z`；
 5. `git push --atomic origin main "refs/tags/vX.Y.Z"` —— 分支和标签一起成功或一起失败。
+
+脚本在 macOS 上会读取系统 HTTPS 代理并用于最后的 `git push`，不会把代理环境带进本地测试；推送固定使用 HTTP/1.1，以规避本机 Git/HTTP/2 推送时遇到的 401 问题。
 
 需要先配置好 Git 提交身份、GitHub 凭据和 `origin`。本项目使用 `gh auth login` 管理的凭据助手时，git 推送可以自动刷新 GitHub CLI 的过期 token。
 
@@ -51,4 +53,5 @@ git push --atomic origin main "refs/tags/vX.Y.Z"
 - `feeds/demo_private.pem` 是公开的演示签名密钥，**不可用于生产**；生产情报必须使用独立的新密钥。
 - 不强制推送（`git push --force`）到 `main`。
 - 每次版本更新只通过本脚本推送一次；不要用多个脚本分别 push 分支和 tag。
+- 若一次发布失败在 push 阶段，先确认原子推送是否已成功，再重试同一条推送；不要重复执行会再次 bump 版本的脚本。
 - 版本号来源只有 `citadel/__init__.py` 和 `pyproject.toml`，保持一致。

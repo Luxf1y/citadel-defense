@@ -33,13 +33,13 @@ if [[ "$DRY_RUN" == "0" ]] && ! git diff --quiet; then
 fi
 
 # On macOS, command-line tools do not automatically use the system proxy.
-# If no proxy was supplied explicitly, reuse the system HTTPS proxy for the push.
+# Remember the system HTTPS proxy for the final push (not for local tests).
+PROXY_TO_USE="${HTTPS_PROXY:-${https_proxy:-}}"
 if [[ -z "${HTTPS_PROXY:-}" && -z "${https_proxy:-}" ]] && command -v scutil >/dev/null 2>&1; then
   PROXY_HOST="$(scutil --proxy 2>/dev/null | awk '/HTTPSProxy/ {print $3; exit}')"
   PROXY_PORT="$(scutil --proxy 2>/dev/null | awk '/HTTPSPort/ {print $3; exit}')"
   if [[ -n "$PROXY_HOST" && -n "$PROXY_PORT" ]]; then
-    export HTTPS_PROXY="http://$PROXY_HOST:$PROXY_PORT"
-    export HTTP_PROXY="$HTTPS_PROXY"
+    PROXY_TO_USE="http://$PROXY_HOST:$PROXY_PORT"
   fi
 fi
 
@@ -107,6 +107,13 @@ git tag -a "v$NEW" -m "Citadel v$NEW — $SUMMARY"
 
 echo "-- 推送到 GitHub --"
 # Use a proxy only when one was explicitly provided by the environment; the
-# repository-local proxy (if configured) remains under Git's control.
-git push --atomic origin main "refs/tags/v$NEW"
+# system proxy on macOS is detected above. Localhost is always bypassed so the
+# push environment can never affect local preview/test traffic.
+if [[ -n "$PROXY_TO_USE" ]]; then
+  export HTTPS_PROXY="$PROXY_TO_USE" HTTP_PROXY="$PROXY_TO_USE"
+  export https_proxy="$PROXY_TO_USE" http_proxy="$PROXY_TO_USE"
+fi
+export NO_PROXY="${NO_PROXY:+$NO_PROXY,}localhost,127.0.0.1,::1"
+export no_proxy="$NO_PROXY"
+git -c http.version=HTTP/1.1 push --atomic origin main "refs/tags/v$NEW"
 echo "已发布 v$NEW: $(git remote get-url origin)"

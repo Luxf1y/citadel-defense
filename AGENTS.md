@@ -2,7 +2,8 @@
 
 - Project: 城防 Citadel — Python 3.9+, zero-dependency web console, tests via `./scripts/test.sh`.
 - Publish target: `origin` → `https://github.com/Luxf1y/citadel-defense` (`main`).
-- **Every version update must be released and pushed once** with:
+- First commit the reviewed feature change(s) on `main`. Then **every version
+  update must be released and pushed once** with:
 
   ```bash
   ./scripts/release.sh patch "short summary"

@@ -320,7 +320,7 @@ VS Code 里的操作：
 
 ## 发布新版本
 
-每次交付新版本都通过一个入口：**先测试，再提交、打标签并推送到 GitHub**。
+先把本版已确认的功能改动正常提交到 `main`（`git add -A && git commit`），再用发布入口：**先测试，再提交版本、打标签并推送到 GitHub**。
 
 ```bash
 ./scripts/release.sh patch "修复了某个问题"
@@ -328,7 +328,7 @@ VS Code 里的操作：
 ./scripts/release.sh 1.0.0 "发布首个稳定版"
 ```
 
-脚本会依次：从 `citadel/__init__.py` / `pyproject.toml` 更新语义化版本号 → 跑完整测试 → `git commit` → 创建 annotated tag → 原子地推送 `main` 与 tag 到 `origin`。测试失败时不会提交或推送。`--dry-run` 只检查并打印计划。详见 [docs/RELEASING.md](docs/RELEASING.md)。
+脚本会依次：从 `citadel/__init__.py` / `pyproject.toml` 更新语义化版本号 → 跑完整测试 → `git commit` → 创建 annotated tag → 原子地推送 `main` 与 tag 到 `origin`。测试失败时不会提交或推送。`--dry-run` 只检查并打印计划。详见 [docs/RELEASING.md](docs/RELEASING.md)。脚本会检查工作区是否干净，避免把未确认的临时改动带入发布。
 
 ## 测试
 
