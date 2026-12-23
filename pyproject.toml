@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "citadel-defense"
+version = "0.1.0"
+description = "A local, layered, reversible active-defense gateway inspired by city fortifications."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["cryptography>=41"]
+
+[project.scripts]
+citadel = "citadel.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["citadel*"]
+
+[tool.setuptools.package-data]
+citadel = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

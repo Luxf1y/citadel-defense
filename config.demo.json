@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "mode": "demo",
+  "data_dir": ".citadel-data",
+  "gateway": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "upstream": null,
+    "demo_site": "demo_site/index.html",
+    "trust_client_ip_header": true,
+    "max_body_bytes": 65536
+  },
+  "control": {
+    "host": "127.0.0.1",
+    "port": 8787
+  },
+  "protection": {
+    "auto_ban": true,
+    "ban_threshold": 80,
+    "score_window_seconds": 900,
+    "ban_minutes": 30,
+    "max_ban_minutes": 1440,
+    "allowlist": [],
+    "rate_capacity": 12,
+    "rate_refill_per_second": 0.25,
+    "tarpit_enabled": true,
+    "tarpit_delay_ms": 120,
+    "honeypot_paths": [
+      "/.env",
+      "/.git/config",
+      "/wp-admin",
+      "/wp-login.php",
+      "/phpmyadmin",
+      "/admin",
+      "/actuator/env",
+      "/server-status"
+    ]
+  },
+  "integrity": {
+    "enabled": true,
+    "watch_paths": ["demo_site"],
+    "interval_seconds": 30,
+    "max_file_bytes": 1048576
+  },
+  "feeds": {
+    "enabled": true,
+    "manifest": "feeds/manifest.json",
+    "public_key": "feeds/demo_public.pem",
+    "sync_seconds": 300,
+    "max_download_bytes": 1048576,
+    "initial_sync": true
+  },
+  "beacon": {
+    "webhook_url": null,
+    "min_severity": "high",
+    "cooldown_seconds": 30
+  },
+  "enforcement": {
+    "mode": "dry_run",
+    "pf_anchor": "com.citadel",
+    "pf_table": "citadel_blocklist"
+  },
+  "retention_days": 14
+}
+

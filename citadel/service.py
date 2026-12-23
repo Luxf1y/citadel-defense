@@ -1,0 +1,657 @@
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import secrets
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlparse
+
+from . import __version__
+from .beacon import BeaconNotifier
+from .config import Config
+from .engine import DefenseEngine
+from .enforcement import EnforcementError, EnforcementResult, make_enforcer
+from .feeds import FeedBundle, FeedError, FeedFetcher
+from .integrity import IntegrityMonitor
+from .models import RequestView
+from .policy import BanPolicy, RiskTracker, TokenBucketLimiter
+from .rules import RuleSet, builtin_rules
+from .store import Store
+from .util import SEVERITY_ORDER, iso_time
+
+
+class Citadel:
+    """Application service shared by gateway, control server, scheduler and CLI."""
+
+    def __init__(self, config: Config, clock: Callable[[], float] = time.time):
+        self.config = config
+        self.clock = clock
+        self.config.data_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.config.data_dir.chmod(0o700)
+        except OSError:
+            pass
+        self.started_at = clock()
+        self.store = Store(config.db_path)
+        self.policy = BanPolicy(config.protection, demo=config.demo)
+        self.risk = RiskTracker(config.protection.score_window_seconds, clock=clock)
+        self.limiter = TokenBucketLimiter(
+            config.protection.rate_capacity, config.protection.rate_refill_per_second, clock=clock
+        )
+        self.rules = self._load_active_rules()
+        self.engine = DefenseEngine(
+            config,
+            self.store,
+            self.rules,
+            self.limiter,
+            self.risk,
+            self.policy,
+            clock=clock,
+        )
+        self.integrity = IntegrityMonitor(
+            config.integrity, config.baseline_path, self.store, config.root, clock=clock
+        )
+        self.enforcer = make_enforcer(config.enforcement)
+        self.beacon = BeaconNotifier(config.beacon, self.store, clock=clock)
+        self.token = self._ensure_token()
+        self.feed_fetcher: Optional[FeedFetcher] = None
+        if config.feeds.enabled and config.feeds.public_key is not None:
+            self.feed_fetcher = FeedFetcher(
+                config.feeds,
+                config.manifest_location,
+                config.root,
+                demo=config.demo,
+                max_bytes=config.feeds.max_download_bytes,
+            )
+        self._last_enforcement_fingerprint: Optional[tuple] = None
+        self._last_enforcement_error_at: float = 0.0
+        self._enforcement_state: Dict[str, Any] = {
+            "at": None,
+            "mode": self.enforcer.mode,
+            "applied": 0,
+            "detail": "",
+        }
+
+    def _load_active_rules(self) -> RuleSet:
+        pack = self.store.get_meta("custom_rule_pack")
+        if pack:
+            try:
+                return RuleSet.from_custom_pack(pack)
+            except Exception:
+                # A corrupt local snapshot must never disable the built-in wall.
+                return RuleSet(builtin_rules())
+        return RuleSet(builtin_rules())
+
+    def _refresh_rules_from_store(self) -> None:
+        """Pick up rule snapshots applied by another process (for example CLI sync)."""
+        rules = self._load_active_rules()
+        self.rules = rules
+        self.engine.rules = rules
+
+    def _ensure_token(self) -> str:
+        try:
+            token = self.config.token_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            token = ""
+        if len(token) < 24:
+            token = secrets.token_urlsafe(32)
+            self.config.token_path.write_text(token + "\n", encoding="utf-8")
+        try:
+            self.config.token_path.chmod(0o600)
+        except OSError:
+            pass
+        return token
+
+    def rotate_token(self) -> str:
+        token = secrets.token_urlsafe(32)
+        self.config.token_path.write_text(token + "\n", encoding="utf-8")
+        try:
+            self.config.token_path.chmod(0o600)
+        except OSError:
+            pass
+        self.token = token
+        return token
+
+    # ------------------------------------------------------------------ startup
+    def initialize(self) -> Dict[str, Any]:
+        result: Dict[str, Any] = {"integrity": "unchanged", "feed": "skipped"}
+        if self.config.integrity.enabled:
+            if self.integrity.ensure_baseline():
+                result["integrity"] = "baseline_created"
+        self.store.add_event(
+            layer="keep",
+            type="system.started",
+            severity="info",
+            message="城防启动 · %s · v%s" % (self.config.mode, __version__),
+            action="start",
+            details={
+                "mode": self.config.mode,
+                "enforcement": self.config.enforcement.mode,
+                "gateway": self.gateway_url,
+            },
+            ts=self.clock(),
+        )
+        if (
+            self.config.feeds.enabled
+            and self.config.feeds.initial_sync
+            and self.feed_fetcher is not None
+            and self.store.last_feed() is None
+        ):
+            sync_result = self.sync_feed(trigger="startup")
+            result["feed"] = sync_result.get("status", "error")
+        self.sync_enforcement()
+        return result
+
+    # ------------------------------------------------------------- presentation
+    @property
+    def gateway_url(self) -> str:
+        host = self.config.gateway.host
+        if host in {"0.0.0.0", "::"}:
+            host = "127.0.0.1" if host == "0.0.0.0" else "::1"
+        if ":" in host and not host.startswith("["):
+            host = "[%s]" % host
+        return "http://%s:%d" % (host, self.config.gateway.port)
+
+    @property
+    def control_url(self) -> str:
+        host = self.config.control.host
+        if ":" in host and not host.startswith("["):
+            host = "[%s]" % host
+        return "http://%s:%d" % (host, self.config.control.port)
+
+    @property
+    def login_url(self) -> str:
+        return "%s/#token=%s" % (self.control_url, self.token)
+
+    # ------------------------------------------------------------------ helpers
+    def _log(
+        self,
+        layer: str,
+        kind: str,
+        severity: str,
+        message: str,
+        ip: Optional[str] = None,
+        action: str = "",
+        details: Optional[Dict[str, Any]] = None,
+        ts: Optional[float] = None,
+    ) -> int:
+        return self.store.add_event(
+            layer, kind, severity, message, ip, action, details, self.clock() if ts is None else ts
+        )
+
+    # ------------------------------------------------------------------- feeds
+    def sync_feed(self, trigger: str = "manual") -> Dict[str, Any]:
+        now = self.clock()
+        # The running gateway may share its SQLite state with a one-shot CLI
+        # sync. Reload the persisted rule snapshot even when this process
+        # already saw the same version, otherwise it would wrongly report
+        # up_to_date while still evaluating the previous in-memory rules.
+        self._refresh_rules_from_store()
+        if not self.config.feeds.enabled or self.feed_fetcher is None:
+            return {"ok": False, "status": "disabled", "error": "情报订阅未启用或缺少公钥"}
+        try:
+            bundle = self.feed_fetcher.fetch()
+        except FeedError as exc:
+            self._log(
+                "keep",
+                "feed.rejected",
+                "high",
+                "情报包被拒绝：%s" % str(exc)[:180],
+                action="reject",
+                details={"trigger": trigger, "error": str(exc)[:300]},
+                ts=now,
+            )
+            return {"ok": False, "status": "rejected", "error": str(exc)}
+        self.store.set_meta("feed_checked_at", now)
+        last = self.store.last_feed()
+        if last is not None and bundle.version < int(last["version"]):
+            error = "拒绝回滚：情报版本 %s 低于已应用的 %s" % (bundle.version, last["version"])
+            self._log(
+                "keep",
+                "feed.rejected",
+                "high",
+                "情报包被拒绝：" + error,
+                action="reject",
+                details={"trigger": trigger, "version": bundle.version, "active_version": last["version"]},
+                ts=now,
+            )
+            return {"ok": False, "status": "rejected", "error": error}
+        if last is not None and bundle.version == int(last["version"]):
+            return {
+                "ok": True,
+                "status": "up_to_date",
+                "version": bundle.version,
+                "message": "已是最新情报版本",
+            }
+        try:
+            new_rules = RuleSet.from_custom_pack(bundle.rules_pack)
+        except Exception as exc:
+            error = "规则包无法加载：%s" % exc
+            self._log(
+                "keep",
+                "feed.rejected",
+                "high",
+                "情报包被拒绝：" + error,
+                action="reject",
+                details={"trigger": trigger, "version": bundle.version},
+                ts=now,
+            )
+            return {"ok": False, "status": "rejected", "error": error}
+
+        entries: List[Dict[str, Any]] = []
+        skipped_expired = 0
+        skipped_policy = 0
+        for item in bundle.ips:
+            if item["expires_at"] <= now:
+                skipped_expired += 1
+                continue
+            allowed, _code = self.policy.check(item["ip"])
+            if not allowed:
+                skipped_policy += 1
+                continue
+            entries.append(
+                {
+                    "ip": item["ip"],
+                    "expires_at": item["expires_at"],
+                    "reason": "情报库：%s" % item["reason"],
+                }
+            )
+        meta = {
+            "version": bundle.version,
+            "source": bundle.source,
+            "generated_at": bundle.generated_at,
+            "applied_at": now,
+            "manifest_sha256": bundle.manifest_sha256,
+            "rules_count": len(new_rules.rules),
+        }
+        try:
+            with self.store.transaction() as conn:
+                stats = self.store.apply_feed_bans(entries, now, conn=conn)
+                self.store.set_meta("custom_rule_pack", bundle.rules_pack, conn=conn)
+                self.store.set_meta("feed_meta", meta, conn=conn)
+                self.store.set_meta("feed_version", bundle.version, conn=conn)
+                self.store.add_feed_history(
+                    version=bundle.version,
+                    applied_at=now,
+                    manifest_sha256=bundle.manifest_sha256,
+                    ips_active=len([entry for entry in entries]),
+                    rules_count=len(new_rules.rules),
+                    details={
+                        "feed": bundle.source,
+                        "trigger": trigger,
+                        "ban_stats": stats,
+                        "skipped_expired": skipped_expired,
+                        "skipped_policy": skipped_policy,
+                        "custom_rules": len([r for r in new_rules.rules if not r.id.startswith("core.")]),
+                    },
+                    conn=conn,
+                )
+        except Exception as exc:
+            error = "应用情报包失败：%s" % exc
+            self._log(
+                "keep",
+                "feed.rejected",
+                "high",
+                "情报包被拒绝：" + error,
+                action="reject",
+                details={"trigger": trigger, "version": bundle.version, "error": str(exc)[:300]},
+                ts=now,
+            )
+            return {"ok": False, "status": "rejected", "error": error}
+
+        self.rules = new_rules
+        self.engine.rules = new_rules
+        custom_count = len([rule for rule in new_rules.rules if not rule.id.startswith("core.")])
+        self._log(
+            "keep",
+            "feed.applied",
+            "medium",
+            "已验签并应用情报 v%s：%d 条 IP，%d 条规则" % (bundle.version, len(entries), len(new_rules.rules)),
+            action="update",
+            details={
+                "version": bundle.version,
+                "source": bundle.source,
+                "ips_submitted": len(entries),
+                "ip_ban_stats": stats,
+                "skipped_expired": skipped_expired,
+                "skipped_policy": skipped_policy,
+                "rules_total": len(new_rules.rules),
+                "rules_custom": custom_count,
+                "signature": "verified-ed25519",
+            },
+            ts=now,
+        )
+        self.sync_enforcement()
+        return {
+            "ok": True,
+            "status": "applied",
+            "version": bundle.version,
+            "ips_submitted": len(entries),
+            "ban_stats": stats,
+            "rules_count": len(new_rules.rules),
+            "message": "已验签并应用 v%s" % bundle.version,
+        }
+
+    def feed_details(self) -> Dict[str, Any]:
+        last = self.store.last_feed()
+        history = self.store.feed_history(limit=20)
+        rules = self.rules.describe()
+        core_count = len([rule for rule in rules if rule["id"].startswith("core.")])
+        return {
+            "enabled": self.config.feeds.enabled,
+            "last": last,
+            "checked_at": self.store.get_meta("feed_checked_at"),
+            "history": history,
+            "rules": rules,
+            "rules_total": len(rules),
+            "rules_core": core_count,
+            "rules_custom": len(rules) - core_count,
+            "sync_seconds": self.config.feeds.sync_seconds,
+            "manifest": self.config.manifest_location,
+            "public_key_configured": self.config.feeds.public_key is not None,
+        }
+
+    # --------------------------------------------------------------- enforcement
+    def enforcement_summary(self) -> Dict[str, Any]:
+        info = self.enforcer.describe()
+        try:
+            preflight = self.enforcer.preflight()
+        except Exception as exc:
+            preflight = {"ok": False, "message": str(exc)[:200]}
+        info["preflight"] = preflight
+        info["active_bans"] = len(self.store.active_bans(now=self.clock()))
+        info["last"] = self._enforcement_state
+        return info
+
+    def sync_enforcement(self) -> EnforcementResult:
+        now = self.clock()
+        active = self.store.active_bans(now=now)
+        ips = sorted({ban["ip"] for ban in active})
+        try:
+            result = self.enforcer.apply(ips)
+        except EnforcementError as exc:
+            if now - self._last_enforcement_error_at > 60:
+                self._log(
+                    "outer_wall",
+                    "system.enforcement_error",
+                    "high",
+                    "系统级封禁应用失败：%s" % str(exc)[:160],
+                    action="error",
+                    details={"error": str(exc)[:300], "mode": self.config.enforcement.mode},
+                    ts=now,
+                )
+                self._last_enforcement_error_at = now
+            result = EnforcementResult(
+                mode=self.config.enforcement.mode,
+                applied=0,
+                would_apply=len(ips),
+                detail=str(exc),
+            )
+        fingerprint = tuple(ips)
+        self._enforcement_state = {
+            "at": now,
+            "time": iso_time(now),
+            "mode": result.mode,
+            "applied": result.applied,
+            "would_apply": result.would_apply,
+            "detail": result.detail,
+        }
+        self._last_enforcement_fingerprint = fingerprint
+        return result
+
+    # --------------------------------------------------------------------- bans
+    def ban_ip(
+        self, ip: str, minutes: int = 60, reason: str = "管理员手动封禁", source: str = "manual"
+    ) -> Dict[str, Any]:
+        try:
+            address = str(ipaddress.ip_address(str(ip).strip()))
+        except ValueError as exc:
+            raise ValueError("不是合法的 IP 地址") from exc
+        allowed, code = self.policy.check(address)
+        if not allowed:
+            raise ValueError("安全护栏阻止封禁：%s" % self.policy.reason_text(code))
+        now = self.clock()
+        minutes = max(1, min(int(minutes), 525600))
+        expires_at = now + minutes * 60
+        clean_reason = (reason or "管理员手动封禁").strip()[:300]
+        self.store.put_ban(address, clean_reason, source, now, expires_at)
+        self.risk.clear(address)
+        self.limiter.reset(address)
+        self._log(
+            "keep",
+            "ban.manual" if source == "manual" else "ban.%s" % source,
+            "high",
+            "手动封禁 %s，%d 分钟" % (address, minutes),
+            ip=address,
+            action="ban",
+            details={
+                "reason": clean_reason,
+                "minutes": minutes,
+                "expires_time": iso_time(expires_at),
+                "source": source,
+            },
+            ts=now,
+        )
+        result = self.sync_enforcement()
+        ban = self.store.get_ban(address, now=now)
+        if ban is not None:
+            ban["enforcement"] = result.detail
+        return ban or {}
+
+    def unban_ip(self, ip: str, reason: str = "admin_unban") -> Dict[str, Any]:
+        try:
+            address = str(ipaddress.ip_address(str(ip).strip()))
+        except ValueError as exc:
+            raise ValueError("不是合法的 IP 地址") from exc
+        now = self.clock()
+        revoked = self.store.revoke_ban(address, reason, now=now)
+        if revoked is None:
+            return {"ok": False, "error": "当前没有生效中的封禁"}
+        self.risk.clear(address)
+        self.limiter.reset(address)
+        self._log(
+            "keep",
+            "ban.revoked",
+            "medium",
+            "已解封 %s" % address,
+            ip=address,
+            action="unban",
+            details={"reason": reason},
+            ts=now,
+        )
+        result = self.sync_enforcement()
+        return {"ok": True, "ip": address, "enforcement": result.detail}
+
+    # ------------------------------------------------------------------ integrity
+    def run_integrity_check(self) -> Dict[str, Any]:
+        return self.integrity.check(now=self.clock())
+
+    # -------------------------------------------------------------------- views
+    def _layer_cards(self, now: float, since: float, integrity: Dict[str, Any], last_feed: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        prot = self.config.protection
+        enforcement = self.enforcement_summary()
+        blocked = self.store.count_events(since, types=["request.blocked"])
+        throttled = self.store.count_events(since, types=["request.throttled"])
+        deceived = self.store.count_events(since, types=["request.deceived"])
+        integrity_events = self.store.count_events(since, types=["integrity.changed"])
+        high_events = self.store.count_events(since, severity_at_least="high")
+        auto_bans = self.store.count_events(since, types=["ban.auto"])
+        integrity_state = integrity.get("status", "pending")
+        integrity_map = {
+            "clean": ("在岗", "文件完整"),
+            "baseline": ("在岗", "基线已建立"),
+            "changed": ("告警", "发现篡改"),
+            "not_configured": ("待配置", "未设置监控目录"),
+            "disabled": ("关闭", "监控已停用"),
+            "pending": ("待检", "等待检查"),
+            "disabled ": ("关闭", ""),
+        }
+        integ_status, integ_label = integrity_map.get(integrity_state, ("观察", str(integrity_state)))
+        feed_status = "在岗" if last_feed else ("待同步" if self.config.feeds.enabled else "关闭")
+        return [
+            {
+                "id": "outer_wall",
+                "name": "外墙",
+                "tagline": "封禁名册 · WAF 拦截",
+                "status": "在岗",
+                "tone": "ok",
+                "metric": "%d 次拦截" % blocked,
+                "detail": "%d 个 IP 正在封禁 · %s" % (enforcement["active_bans"], enforcement["label"]),
+                "count": blocked,
+            },
+            {
+                "id": "moat",
+                "name": "护城河",
+                "tagline": "令牌桶限流 · 拖延",
+                "status": "在岗",
+                "tone": "ok",
+                "metric": "%d 次限流" % throttled,
+                "detail": "容量 %d，每秒回补 %.2f；命中后累积风险分" % (prot.rate_capacity, prot.rate_refill_per_second),
+                "count": throttled,
+            },
+            {
+                "id": "barbican",
+                "name": "瓮城",
+                "tagline": "诱饵入口 · 伪造响应",
+                "status": "布防" if prot.honeypot_paths else "空置",
+                "tone": "ok" if prot.honeypot_paths else "warn",
+                "metric": "%d 次诱捕" % deceived,
+                "detail": "%d 个诱饵入口，触碰即记 100 风险分并自动封禁" % len(prot.honeypot_paths),
+                "count": deceived,
+            },
+            {
+                "id": "inner_wall",
+                "name": "内墙",
+                "tagline": "文件完整性 · 篡改告警",
+                "status": integ_status,
+                "tone": "alert" if integrity_state in {"changed"} else ("ok" if integrity_state in {"clean", "baseline"} else "warn"),
+                "metric": "%d 个文件受保护" % int(integrity.get("files", 0) or 0),
+                "detail": integrity.get("summary", "等待首次完整性检查"),
+                "count": integrity_events,
+            },
+            {
+                "id": "beacon",
+                "name": "烽火台",
+                "tagline": "实时告警 · Webhook 联动",
+                "status": "接通" if self.config.beacon.webhook_url else "站内警戒",
+                "tone": "ok",
+                "metric": "%d 条高危事件" % high_events,
+                "detail": "Webhook 已配置" if self.config.beacon.webhook_url else "使用控制台事件流；按需配置 Webhook",
+                "count": high_events,
+            },
+            {
+                "id": "keep",
+                "name": "帅帐",
+                "tagline": "验签情报 · 自动更新规则",
+                "status": feed_status,
+                "tone": "ok" if last_feed else "warn",
+                "metric": "%d 条规则" % len(self.rules.rules),
+                "detail": "情报 v%s" % last_feed["version"] if last_feed else "等待首个签名情报包",
+                "count": auto_bans,
+            },
+        ]
+
+    def overview(self, now: Optional[float] = None) -> Dict[str, Any]:
+        stamp = self.clock() if now is None else now
+        since = stamp - 86400
+        active_bans = self.store.active_bans(now=stamp)
+        last_feed = self.store.last_feed()
+        integrity = self.integrity.status()
+        requests_24h = self.store.count_events(since, type_prefix="request.")
+        blocked_24h = self.store.count_events(
+            since, types=["request.blocked", "request.throttled", "request.deceived"]
+        )
+        high_24h = self.store.count_events(since, severity_at_least="high")
+        auto_bans_24h = self.store.count_events(since, types=["ban.auto"])
+        recent_high = self.store.count_events(stamp - 300, severity_at_least="high")
+        if recent_high >= 4:
+            threat = {"level": "alert", "label": "临战", "detail": "近 5 分钟出现 %d 条高危事件" % recent_high}
+        elif recent_high >= 1:
+            threat = {"level": "guarded", "label": "戒备", "detail": "近 5 分钟出现 %d 条高危事件" % recent_high}
+        else:
+            threat = {"level": "calm", "label": "海晏", "detail": "近 5 分钟无高危事件"}
+        return {
+            "name": "城防 Citadel",
+            "version": __version__,
+            "now": iso_time(stamp),
+            "started_at": iso_time(self.started_at),
+            "mode": self.config.mode,
+            "demo": self.config.demo,
+            "threat": threat,
+            "stats": {
+                "requests_24h": requests_24h,
+                "blocked_24h": blocked_24h,
+                "allowed_24h": max(0, requests_24h - blocked_24h),
+                "high_events_24h": high_24h,
+                "auto_bans_24h": auto_bans_24h,
+                "active_bans": len(active_bans),
+                "risk_sources": self.risk.active_count(now=stamp),
+            },
+            "risk": {"active_sources": self.risk.active_count(now=stamp), "top": self.risk.top(now=stamp, limit=8)},
+            "timeline": self.store.minute_series(stamp, minutes=20),
+            "top_attackers": self.store.recent_attackers(since, limit=5),
+            "layers": self._layer_cards(stamp, since, integrity, last_feed),
+            "feed": {
+                "enabled": self.config.feeds.enabled,
+                "last": last_feed,
+                "version": last_feed["version"] if last_feed else None,
+                "rules_total": len(self.rules.rules),
+                "sync_seconds": self.config.feeds.sync_seconds,
+            },
+            "integrity": integrity,
+            "enforcement": self.enforcement_summary(),
+            "urls": {
+                "gateway": self.gateway_url,
+                "control": self.control_url,
+                "protected": self.config.gateway.upstream or (str(self.config.gateway.demo_site) if self.config.gateway.demo_site else ""),
+            },
+            "beacon": {"enabled": bool(self.config.beacon.webhook_url)},
+            "token_configured": True,
+        }
+
+    def list_events(
+        self,
+        limit: int = 80,
+        ip: Optional[str] = None,
+        layer: Optional[str] = None,
+        min_severity: Optional[str] = None,
+        types: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        items = self.store.list_events(limit=500, ip=ip, types=types)
+        if layer:
+            items = [item for item in items if item["layer"] == layer]
+        if min_severity:
+            threshold = SEVERITY_ORDER.get(min_severity, 0)
+            items = [item for item in items if SEVERITY_ORDER.get(item["severity"], 0) >= threshold]
+        return items[: max(1, min(int(limit), 500))]
+
+    def list_bans(self, active_only: bool = False) -> List[Dict[str, Any]]:
+        return self.store.list_bans(active_only=active_only, now=self.clock(), limit=500)
+
+    def export_evidence(self, ip: str) -> Dict[str, Any]:
+        try:
+            address = str(ipaddress.ip_address(str(ip).strip()))
+        except ValueError as exc:
+            raise ValueError("不是合法的 IP 地址") from exc
+        events = self.list_events(limit=500, ip=address)
+        events.sort(key=lambda item: item["id"])
+        return {
+            "schema": 1,
+            "exported_at": iso_time(self.clock()),
+            "ip": address,
+            "current_ban": self.store.get_ban(address, now=self.clock()),
+            "events": events,
+            "note": "证据包仅含截断并脱敏后的请求摘要，不含管理员令牌或完整凭据。",
+        }
+
+    def poll_beacon(self) -> Dict[str, Any]:
+        return self.beacon.poll_once()
+
+    def purge_old(self) -> int:
+        return self.store.purge_old(self.clock() - self.config.retention_days * 86400)
+
+    def close(self) -> None:
+        self.store.close()

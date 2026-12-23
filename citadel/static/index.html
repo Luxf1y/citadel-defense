@@ -1,0 +1,577 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0b0d0b">
+  <title>城防 Citadel · 分层主动防御</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+
+  <section class="login-screen" id="loginScreen" aria-labelledby="loginTitle">
+    <div class="login-atmosphere" aria-hidden="true">
+      <span class="login-orb login-orb-a"></span>
+      <span class="login-orb login-orb-b"></span>
+      <span class="login-glyph">城</span>
+    </div>
+    <div class="login-card">
+      <div class="seal seal-large">城</div>
+      <p class="eyebrow">LOCAL DEFENSE CONSOLE</p>
+      <h1 id="loginTitle">进入帅帐</h1>
+      <p class="login-lead">输入本机控制台令牌，查看城防态势、封禁名册与情报验签结果。</p>
+      <form id="loginForm" autocomplete="off">
+        <label for="tokenInput">控制台令牌</label>
+        <input id="tokenInput" name="token" type="password" spellcheck="false" autocomplete="off" placeholder="粘贴 admin_token" required>
+        <button class="btn btn-primary btn-wide" type="submit">验证并进入</button>
+      </form>
+      <p class="login-error" id="loginError" role="alert"></p>
+      <p class="login-hint">令牌位于项目目录 <code>.citadel-data/admin_token</code>。也可以直接打开终端打印的带 <code>#token=</code> 的一键链接。令牌只保存在当前标签页。</p>
+    </div>
+  </section>
+
+  <div class="app" id="app" hidden>
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand">
+        <div class="seal">城</div>
+        <div>
+          <div class="brand-name">城防</div>
+          <div class="brand-latin">CITADEL</div>
+        </div>
+      </div>
+      <p class="brand-copy">外层御敌，内层守心。<br>主动，而不失克制。</p>
+
+      <div class="sidebar-label">防区视图</div>
+      <nav class="nav" aria-label="视图切换">
+        <button class="nav-item is-active" type="button" data-view="overview" aria-current="page">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21h18M5 21V9l7-5 7 5v12M9 21v-6h6v6"/></svg>
+          <span>城防总览</span>
+          <span class="nav-mark"></span>
+        </button>
+        <button class="nav-item" type="button" data-view="events">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3c2 4 4 5 4 9a4 4 0 0 1-8 0c0-2 1-3 2-5 .5 2 1.5 2 2 3 .5-2 0-5 0-7z"/><path d="M5 21h14"/></svg>
+          <span>烽火事件流</span>
+          <span class="nav-mark"></span>
+        </button>
+        <button class="nav-item" type="button" data-view="bans">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M6 6l12 12M9 9h.01M15 15h.01"/></svg>
+          <span>封禁名册</span>
+          <span class="nav-mark"></span>
+        </button>
+        <button class="nav-item" type="button" data-view="intel">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h12a2 2 0 0 1 2 2v14H7a2 2 0 0 1-2-2z"/><path d="M5 18a2 2 0 0 1 2-2h12M9 8h6M9 12h5"/></svg>
+          <span>规则与情报</span>
+          <span class="nav-mark"></span>
+        </button>
+        <button class="nav-item" type="button" data-view="integrity">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4-3 7-7 9-4-2-7-5-7-9V6z"/><path d="M9 12l2 2 4-5"/></svg>
+          <span>内墙体检</span>
+          <span class="nav-mark"></span>
+        </button>
+        <button class="nav-item" type="button" data-view="drill">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+          <span>本地演练场</span>
+          <span class="nav-mark"></span>
+        </button>
+      </nav>
+
+      <div class="sidebar-rule"></div>
+      <div class="sidebar-principle">
+        <span class="eyebrow">RULES OF ENGAGEMENT</span>
+        <p>不向第三方发起报复性攻击。主动反制限定在本地封禁、诱捕、拖延、告警与取证。</p>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="online-line"><span class="live-dot"></span><span>网关监听中</span></div>
+        <div class="sidebar-meta" id="sideEnforcement">网关层封禁</div>
+        <div class="sidebar-meta">Citadel <span id="sideVersion">v0.1.0</span></div>
+      </div>
+    </aside>
+
+    <div class="main-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <span class="crumb">城防司令台</span>
+          <span class="crumb-slash">/</span>
+          <span class="crumb-sub" id="topbarSubtitle">城防总览</span>
+        </div>
+        <div class="topbar-right">
+          <span class="pill pill-accent" id="modePill">演练模式</span>
+          <span class="pill pill-quiet desktop-only" id="enforcementPill">网关层封禁</span>
+          <span class="clock" id="liveClock" aria-label="当前时间"></span>
+          <button class="btn btn-small btn-outline" type="button" id="syncTop">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.9-4M4 5v4h4M4 13a8 8 0 0 0 14.9 4M20 19v-4h-4"/></svg>
+            <span>同步情报</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="main" id="main" tabindex="-1">
+        <!-- ============================================================ OVERVIEW -->
+        <section class="view is-active" data-view-panel="overview" aria-labelledby="overviewTitle">
+          <div class="overview-hero">
+            <div class="hero-copy">
+              <div class="eyebrow"><span>DEFENSE POSTURE</span><span class="eyebrow-dot"></span><span>实时态势</span></div>
+              <h1 id="overviewTitle">六层城防，<em>一体联动。</em></h1>
+              <p class="lead">让每一次来犯都留下代价，让每一次规则更新都经过验签。外层封禁，内层守心。</p>
+            </div>
+            <div class="threat-block">
+              <div class="threat-seal" id="threatSeal" data-level="calm">
+                <span class="threat-ring"></span>
+                <span class="threat-xs">当前态势</span>
+                <strong id="threatLabel">海晏</strong>
+              </div>
+              <div class="threat-copy">
+                <span class="eyebrow">THREAT LEVEL</span>
+                <strong id="threatSummary">近 5 分钟无高危事件</strong>
+                <span id="threatDetail">城防各层正在安静值守。</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="notice-strip" id="demoNotice">
+            <span class="notice-sigil">演</span>
+            <div>
+              <strong>演练模式 · 仅本机回环地址</strong>
+              <span id="enforcementNote">封禁在网关层生效，不改动系统内核防火墙。</span>
+            </div>
+            <span class="notice-mono" id="noticeMono">127.0.0.1</span>
+          </div>
+
+          <div class="kpi-grid">
+            <article class="kpi-card">
+              <div class="kpi-top"><span class="kpi-index">01</span><span class="kpi-tag">REQUESTS / 24H</span></div>
+              <strong class="kpi-value" id="kpiRequests">0</strong>
+              <div class="kpi-label">近 24 小时来犯</div>
+              <div class="kpi-sub" id="kpiRequestsSub">含正常访客与恶意流量</div>
+            </article>
+            <article class="kpi-card kpi-card-rust">
+              <div class="kpi-top"><span class="kpi-index">02</span><span class="kpi-tag">INTERCEPTED / 24H</span></div>
+              <strong class="kpi-value" id="kpiBlocked">0</strong>
+              <div class="kpi-label">已拦截、限流或诱捕</div>
+              <div class="kpi-sub" id="kpiBlockedSub">拦截率 0%</div>
+            </article>
+            <article class="kpi-card kpi-card-gold">
+              <div class="kpi-top"><span class="kpi-index">03</span><span class="kpi-tag">ACTIVE BANS</span></div>
+              <strong class="kpi-value" id="kpiBans">0</strong>
+              <div class="kpi-label">生效中的封禁</div>
+              <div class="kpi-sub" id="kpiBansSub">由外层城墙执行</div>
+            </article>
+            <article class="kpi-card kpi-card-jade">
+              <div class="kpi-top"><span class="kpi-index">04</span><span class="kpi-tag">HIGH SIGNALS / 24H</span></div>
+              <strong class="kpi-value" id="kpiHigh">0</strong>
+              <div class="kpi-label">高危烽火事件</div>
+              <div class="kpi-sub" id="kpiHighSub">已送达控制台事件流</div>
+            </article>
+          </div>
+
+          <div class="overview-grid">
+            <section class="card fortress-card" aria-labelledby="fortressTitle">
+              <header class="card-head">
+                <div>
+                  <span class="eyebrow">FORTRESS MAP · DEFENSE IN DEPTH</span>
+                  <h2 id="fortressTitle">城防纵深</h2>
+                </div>
+                <span class="pill pill-quiet" id="fortressPill">六层在岗</span>
+              </header>
+              <div class="fortress-wrap">
+                <svg class="fortress-svg" viewBox="0 0 640 372" role="img" aria-labelledby="fortressTitle fortressDesc">
+                  <title id="fortressDesc">古城防示意图：护城河、外墙、瓮城、内墙、烽火台与帅帐六层纵深。</title>
+                  <defs>
+                    <linearGradient id="moatFill" x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0" stop-color="#163534"/><stop offset="1" stop-color="#0c1e20"/>
+                    </linearGradient>
+                    <linearGradient id="keepFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0" stop-color="#3a2a1b"/><stop offset="1" stop-color="#1c1812"/>
+                    </linearGradient>
+                    <radialGradient id="keepGlow" cx="50%" cy="50%" r="55%">
+                      <stop offset="0" stop-color="#f0c987" stop-opacity=".22"/><stop offset="1" stop-color="#f0c987" stop-opacity="0"/>
+                    </radialGradient>
+                    <pattern id="mapGrid" width="32" height="32" patternUnits="userSpaceOnUse">
+                      <path d="M32 0H0V32" fill="none" stroke="#e4ca9d" stroke-opacity=".055"/>
+                    </pattern>
+                    <filter id="flameGlow" x="-80%" y="-80%" width="260%" height="260%">
+                      <feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+                    </filter>
+                  </defs>
+                  <rect width="640" height="372" rx="18" fill="#0c100e"/>
+                  <rect width="640" height="372" rx="18" fill="url(#mapGrid)"/>
+
+                  <g class="fort-layer" data-layer-node="moat">
+                    <rect class="moat-shape" x="12" y="16" width="616" height="342" rx="54"/>
+                    <path class="moat-wave" d="M32 74q14-8 28 0t28 0 28 0M28 92q14-8 28 0t28 0 28 0M548 302q14-8 28 0t28 0M554 320q14-8 28 0"/>
+                    <path class="moat-wave" d="M456 38q12-7 24 0t24 0 24 0M70 338q12-7 24 0t24 0"/>
+                    <text class="fort-label" x="34" y="47">护城河</text>
+                    <text class="fort-sub" x="105" y="46">MOAT · 限流 / 拖延</text>
+                  </g>
+
+                  <g class="fort-layer" data-layer-node="outer_wall">
+                    <rect class="outer-wall-shape" x="50" y="58" width="540" height="270" rx="24"/>
+                    <rect class="outer-wall-inner" x="60" y="68" width="520" height="250" rx="16"/>
+                    <path class="crenel" d="M74 58v-8h16v8M116 58v-8h16v8M158 58v-8h16v8M200 58v-8h16v8M242 58v-8h16v8M398 58v-8h16v8M440 58v-8h16v8M482 58v-8h16v8M524 58v-8h16v8M566 58v-8h16v8"/>
+                    <path class="crenel" d="M74 328v8h16v-8M116 328v8h16v-8M158 328v8h16v-8M200 328v8h16v-8M242 328v8h16v-8M398 328v8h16v-8M440 328v8h16v-8M482 328v8h16v-8M524 328v8h16v-8M566 328v8h16v-8"/>
+                    <text class="fort-label" x="72" y="88">外墙</text>
+                    <text class="fort-sub" x="116" y="87">OUTER WALL · 封禁 / WAF</text>
+                  </g>
+
+                  <g class="fort-layer" data-layer-node="inner_wall">
+                    <rect class="inner-wall-shape" x="126" y="100" width="388" height="164" rx="16"/>
+                    <rect class="inner-wall-inner" x="136" y="110" width="368" height="144" rx="11"/>
+                    <text class="fort-label" x="146" y="128">内墙</text>
+                    <text class="fort-sub" x="190" y="127">INNER WALL · 完整性</text>
+                  </g>
+
+                  <g class="fort-layer" data-layer-node="barbican">
+                    <path class="barbican-shape" d="M272 325v-27q0-14 14-14h68q14 0 14 14v27q0 30-20 30h-56q-20 0-20-30z"/>
+                    <path class="barbican-gate" d="M302 355v-22a18 18 0 0 1 36 0v22"/>
+                    <text class="fort-label" x="291" y="307">瓮城</text>
+                    <text class="fort-sub" x="338" y="306">DECOY</text>
+                  </g>
+
+                  <g class="fort-layer" data-layer-node="keep">
+                    <circle cx="320" cy="182" r="108" fill="url(#keepGlow)"/>
+                    <rect class="keep-shape" x="234" y="144" width="172" height="86" rx="9"/>
+                    <rect class="keep-inner" x="243" y="153" width="154" height="68" rx="4"/>
+                    <path class="keep-ridge" d="M234 154l86-22 86 22"/>
+                    <text class="keep-title" x="320" y="182" text-anchor="middle">帅帐</text>
+                    <text class="keep-sub" x="320" y="205" text-anchor="middle">KEEP · 指挥与审计</text>
+                  </g>
+
+                  <g class="fort-layer" data-layer-node="beacon">
+                    <path class="beacon-tower" d="M506 106h38v27h-38zM511 106V86h28v20M516 86V72h18v14"/>
+                    <path class="beacon-flame" filter="url(#flameGlow)" d="M530 28c12 15 18 21 9 32-5 6-14 7-20 2-8-7-3-16 3-22 2 5 4 6 6 8 2-6 0-13 2-20z"/>
+                    <circle class="beacon-spark" cx="530" cy="42" r="3"/>
+                    <text class="fort-label" x="467" y="133">烽火台</text>
+                    <text class="fort-sub" x="463" y="147">BEACON · 告警</text>
+                  </g>
+
+                  <g class="compass" aria-hidden="true">
+                    <path d="M594 48l5-12 5 12-5-4z"/><text x="599" y="65" text-anchor="middle">N</text>
+                  </g>
+                  <text class="svg-caption" x="28" y="354">层层设防，不追出城。</text>
+                </svg>
+              </div>
+              <div class="layer-grid" id="layerGrid"></div>
+            </section>
+
+            <div class="side-stack">
+              <section class="card feed-card" aria-labelledby="beaconTitle">
+                <header class="card-head">
+                  <div>
+                    <span class="eyebrow">LIVE SIGNALS</span>
+                    <h2 id="beaconTitle">烽火台</h2>
+                  </div>
+                  <button class="text-link" type="button" data-goto="events">全部事件 <span aria-hidden="true">→</span></button>
+                </header>
+                <div class="event-feed" id="overviewEvents" aria-live="polite"></div>
+              </section>
+
+              <section class="card pulse-card" aria-labelledby="pulseTitle">
+                <header class="card-head">
+                  <div>
+                    <span class="eyebrow">SIGNAL &amp; PRESSURE</span>
+                    <h2 id="pulseTitle">来犯脉冲</h2>
+                  </div>
+                  <span class="mini-legend"><i></i> 近 20 分钟</span>
+                </header>
+                <div class="pulse-bars" id="pulseBars" role="img" aria-label="近 20 分钟请求量柱状图"></div>
+                <div class="attacker-head">
+                  <span>活跃来源</span><span>命中次数</span>
+                </div>
+                <div class="attacker-list" id="topAttackers"></div>
+              </section>
+            </div>
+          </div>
+        </section>
+
+        <!-- ============================================================== EVENTS -->
+        <section class="view" data-view-panel="events" aria-labelledby="eventsTitle" hidden>
+          <div class="view-head">
+            <div>
+              <span class="eyebrow">BEACON TOWER · EVENT STREAM</span>
+              <h1 id="eventsTitle">烽火事件流</h1>
+              <p class="lead">从 WAF 拦截、限流、诱捕到情报更新，所有城防决策都留痕。高危事件会触发烽火台告警。</p>
+            </div>
+            <div class="view-stat">
+              <strong id="eventsCount">0</strong>
+              <span>当前载入</span>
+            </div>
+          </div>
+          <div class="card table-card">
+            <div class="toolbar">
+              <div class="filter-group" role="group" aria-label="事件筛选">
+                <button class="filter-chip is-active" type="button" data-event-filter="all">全部</button>
+                <button class="filter-chip" type="button" data-event-filter="high">高危</button>
+                <button class="filter-chip" type="button" data-event-filter="request">请求</button>
+                <button class="filter-chip" type="button" data-event-filter="ban">封禁</button>
+                <button class="filter-chip" type="button" data-event-filter="system">系统 / 情报</button>
+              </div>
+              <label class="search-box">
+                <span class="visually-hidden">按 IP 或关键词搜索事件</span>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M16 16l5 5"/></svg>
+                <input id="eventSearch" type="search" placeholder="按 IP、防线或关键词过滤" autocomplete="off">
+              </label>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table" aria-describedby="eventFooter">
+                <thead>
+                  <tr><th>时间</th><th>级别</th><th>防线</th><th>来源</th><th>事件</th></tr>
+                </thead>
+                <tbody id="eventsBody"></tbody>
+              </table>
+              <div class="empty-state" id="eventsEmpty" hidden>没有符合筛选条件的事件。</div>
+            </div>
+            <div class="table-footer" id="eventFooter">
+              <span>显示最近 <span id="eventLimit">200</span> 条事件；后台按保留策略自动清理旧记录。</span>
+              <button class="text-link" type="button" id="eventsRefresh">刷新</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ BANS -->
+        <section class="view" data-view-panel="bans" aria-labelledby="bansTitle" hidden>
+          <div class="view-head">
+            <div>
+              <span class="eyebrow">OUTER WALL · BAN REGISTER</span>
+              <h1 id="bansTitle">封禁名册</h1>
+              <p class="lead">来自风险评分、管理员手动决定和签名威胁情报的 IP。白名单与私有、保留地址永远受安全护栏保护。</p>
+            </div>
+            <div class="view-stat">
+              <strong id="bansActiveCount">0</strong>
+              <span>生效中</span>
+            </div>
+          </div>
+          <div class="bans-layout">
+            <section class="card ban-form-card" aria-labelledby="banFormTitle">
+              <header class="card-head">
+                <div>
+                  <span class="eyebrow">MANUAL ORDER</span>
+                  <h2 id="banFormTitle">手令封禁</h2>
+                </div>
+              </header>
+              <form id="banForm" class="stack-form" autocomplete="off">
+                <label for="banIp">IP 地址</label>
+                <input id="banIp" name="ip" type="text" inputmode="decimal" placeholder="203.0.113.120" maxlength="64" required>
+                <div class="form-row">
+                  <div>
+                    <label for="banMinutes">时长（分钟）</label>
+                    <input id="banMinutes" name="minutes" type="number" min="1" max="525600" value="60" required>
+                  </div>
+                  <div class="grow">
+                    <label for="banReason">事由</label>
+                    <input id="banReason" name="reason" type="text" maxlength="200" value="管理员研判后手动封禁">
+                  </div>
+                </div>
+                <button class="btn btn-primary btn-wide" type="submit">签署封禁手令</button>
+                <p class="form-hint">演示模式可使用 RFC 5737 文档地址；生产模式只允许封禁公网地址。回环、私网和保留网段会被安全护栏拒绝。</p>
+              </form>
+            </section>
+            <section class="card table-card bans-table-card" aria-labelledby="banListTitle">
+              <header class="card-head">
+                <div>
+                  <span class="eyebrow">ACTIVE &amp; RECENT</span>
+                  <h2 id="banListTitle">名册</h2>
+                </div>
+                <div class="segmented" role="group" aria-label="封禁筛选">
+                  <button class="is-active" type="button" data-ban-filter="active">生效中</button>
+                  <button type="button" data-ban-filter="all">全部记录</button>
+                </div>
+              </header>
+              <div class="table-scroll">
+                <table class="data-table ban-table">
+                  <thead><tr><th>IP</th><th>来源 / 事由</th><th>到期</th><th>操作</th></tr></thead>
+                  <tbody id="bansBody"></tbody>
+                </table>
+                <div class="empty-state" id="bansEmpty" hidden>当前没有记录。</div>
+              </div>
+            </section>
+          </div>
+        </section>
+
+        <!-- =============================================================== INTEL -->
+        <section class="view" data-view-panel="intel" aria-labelledby="intelTitle" hidden>
+          <div class="view-head">
+            <div>
+              <span class="eyebrow">KEEP · SIGNED INTELLIGENCE</span>
+              <h1 id="intelTitle">规则与情报</h1>
+              <p class="lead">只接收声明式的 IP 名册与 WAF 正则规则。每份清单都验证 Ed25519 签名、文件哈希与版本单调性，验签失败绝不落地。</p>
+            </div>
+            <div class="view-stat">
+              <strong id="rulesTotalView">0</strong>
+              <span>规则总数</span>
+            </div>
+          </div>
+          <div class="intel-top">
+            <section class="card intel-status-card">
+              <div class="intel-seal"><span>验</span></div>
+              <div class="grow">
+                <span class="eyebrow">LATEST SIGNED FEED</span>
+                <h2 id="feedHeadline">等待首个情报包</h2>
+                <p id="feedMeta">尚未应用签名情报</p>
+                <div class="intel-badges" id="intelBadges"></div>
+              </div>
+              <button class="btn btn-primary" type="button" id="syncIntelBtn">立即同步并验签</button>
+            </section>
+          </div>
+          <div class="intel-grid">
+            <section class="card intel-history-card" aria-labelledby="historyTitle">
+              <header class="card-head">
+                <div><span class="eyebrow">AUDIT TRAIL</span><h2 id="historyTitle">更新记录</h2></div>
+                <span class="pill pill-quiet" id="syncEveryPill">每 5 分钟</span>
+              </header>
+              <div class="history-list" id="feedHistory"></div>
+            </section>
+            <section class="card rules-card" aria-labelledby="rulesTitle">
+              <header class="card-head">
+                <div><span class="eyebrow">DECLARATIVE RULES</span><h2 id="rulesTitle">规则库</h2></div>
+                <div class="rule-counts" id="ruleCounts"></div>
+              </header>
+              <div class="rule-list" id="ruleList"></div>
+            </section>
+          </div>
+        </section>
+
+        <!-- =========================================================== INTEGRITY -->
+        <section class="view" data-view-panel="integrity" aria-labelledby="integrityTitle" hidden>
+          <div class="view-head">
+            <div>
+              <span class="eyebrow">INNER WALL · FILE INTEGRITY</span>
+              <h1 id="integrityTitle">内墙体检</h1>
+              <p class="lead">为关键文件建立 SHA-256 基线，周期巡检新增、删除与修改。内墙告警不自动覆盖基线，交给管理员研判。</p>
+            </div>
+            <button class="btn btn-outline" type="button" id="integrityCheckBtn">立即巡检</button>
+          </div>
+          <section class="card integrity-status-card" id="integrityStatusCard">
+            <div class="integrity-icon" id="integrityIcon"><span>✓</span></div>
+            <div class="grow">
+              <span class="eyebrow">INNER WALL STATUS</span>
+              <h2 id="integrityHeadline">等待首次完整性检查</h2>
+              <p id="integritySummary">尚未读取基线</p>
+              <div class="integrity-facts">
+                <span>基线文件 <strong id="integrityFiles">0</strong></span>
+                <span>最近巡检 <strong id="integrityChecked">—</strong></span>
+                <span>监控路径 <strong id="integrityPaths">—</strong></span>
+              </div>
+            </div>
+            <div class="integrity-stamp" id="integrityStamp">待检</div>
+          </section>
+          <div class="integrity-diff-grid">
+            <section class="card diff-card">
+              <div class="diff-head"><span class="diff-mark diff-add">+</span><div><span class="eyebrow">ADDED</span><h2>新增文件</h2></div></div>
+              <ul id="integrityAdded" class="diff-list"></ul>
+            </section>
+            <section class="card diff-card">
+              <div class="diff-head"><span class="diff-mark diff-mod">~</span><div><span class="eyebrow">MODIFIED</span><h2>被修改文件</h2></div></div>
+              <ul id="integrityModified" class="diff-list"></ul>
+            </section>
+            <section class="card diff-card">
+              <div class="diff-head"><span class="diff-mark diff-del">−</span><div><span class="eyebrow">REMOVED</span><h2>已删除文件</h2></div></div>
+              <ul id="integrityRemoved" class="diff-list"></ul>
+            </section>
+          </div>
+          <div class="integrity-notes">
+            <div class="mini-card">
+              <span class="eyebrow">HOW IT WORKS</span>
+              <h3>指纹先行，不读内容上云</h3>
+              <p>基线只保存路径、大小、修改时间与 SHA-256 摘要。文件内容不会离开本机，也不会被发送给情报源。</p>
+            </div>
+            <div class="mini-card">
+              <span class="eyebrow">OPERATOR RULE</span>
+              <h3>先研判，重建线要慎重</h3>
+              <p>发现篡改时，应对比备份与变更记录。只有确认当前文件是可信版本后，才用 <code>python -m citadel integrity init</code> 重建基线。</p>
+            </div>
+            <div class="mini-card">
+              <span class="eyebrow">BOUNDARY</span>
+              <h3>监控，不改写</h3>
+              <p>内墙巡检只读不写；它不会擅自回滚文件，避免在未确认业务状态时造成二次破坏。</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ DRILL -->
+        <section class="view" data-view-panel="drill" aria-labelledby="drillTitle" hidden>
+          <div class="view-head">
+            <div>
+              <span class="eyebrow">LOCAL TRAFFIC RANGE</span>
+              <h1 id="drillTitle">本地演练场</h1>
+              <p class="lead">演练流量只发往本机回环网关，并使用 RFC 5737 文档地址作为虚构来源。不会扫描、连接或攻击任何外部地址。</p>
+            </div>
+            <div class="range-badge"><span>RANGE</span><strong>127.0.0.1</strong></div>
+          </div>
+          <div class="drill-layout">
+            <div class="drill-grid" id="drillGrid">
+              <article class="drill-card" data-drill-card="sqli">
+                <div class="drill-top"><span class="drill-glyph">Ø</span><span class="layer-tag layer-outer_wall">外墙</span></div>
+                <h2>SQL 注入探测</h2>
+                <p>携带 UNION SELECT 载荷。首次命中记 45 分并拦截，再次点击同类型达到封禁阈值。</p>
+                <div class="drill-meta"><code>203.0.113.66</code><span>风险 +45 / 次</span></div>
+                <button class="btn btn-outline btn-wide" type="button" data-drill="sqli">发起演练</button>
+              </article>
+              <article class="drill-card" data-drill-card="traversal">
+                <div class="drill-top"><span class="drill-glyph">↯</span><span class="layer-tag layer-outer_wall">外墙</span></div>
+                <h2>目录穿越</h2>
+                <p>URL 编码的双点路径试图读取 <code>/etc/passwd</code>。会在网关被解码复检并拦截。</p>
+                <div class="drill-meta"><code>203.0.113.67</code><span>风险 +45 / 次</span></div>
+                <button class="btn btn-outline btn-wide" type="button" data-drill="traversal">发起演练</button>
+              </article>
+              <article class="drill-card" data-drill-card="scanner">
+                <div class="drill-top"><span class="drill-glyph">⌖</span><span class="layer-tag layer-outer_wall">外墙</span></div>
+                <h2>扫描器指纹</h2>
+                <p>伪装成 sqlmap 的 User-Agent。WAF 依据签名指纹瞬时拦截并累计风险分。</p>
+                <div class="drill-meta"><code>203.0.113.68</code><span>风险 +60 / 次</span></div>
+                <button class="btn btn-outline btn-wide" type="button" data-drill="scanner">发起演练</button>
+              </article>
+              <article class="drill-card drill-card-hot" data-drill-card="honeypot">
+                <div class="drill-top"><span class="drill-glyph">◇</span><span class="layer-tag layer-barbican">瓮城</span></div>
+                <h2>触碰诱饵入口</h2>
+                <p>访问 <code>/.env</code>，获得一份全是虚构值的假配置，来源立即记 100 分并被封禁。</p>
+                <div class="drill-meta"><code>203.0.113.69</code><span>风险 +100</span></div>
+                <button class="btn btn-primary btn-wide" type="button" data-drill="honeypot">踏入瓮城</button>
+              </article>
+              <article class="drill-card" data-drill-card="rate">
+                <div class="drill-top"><span class="drill-glyph">≈</span><span class="layer-tag layer-moat">护城河</span></div>
+                <h2>令牌桶洪水</h2>
+                <p>连续发送请求耗尽令牌桶：先放行，再从 429 限流转为 403 封禁。风险分随限流累加。</p>
+                <div class="drill-meta"><code>203.0.113.70</code><span>连发 22 次</span></div>
+                <button class="btn btn-outline btn-wide" type="button" data-drill="rate">发起演练</button>
+              </article>
+              <article class="drill-card" data-drill-card="normal">
+                <div class="drill-top"><span class="drill-glyph">✓</span><span class="layer-tag layer-safe">放行</span></div>
+                <h2>正常访客</h2>
+                <p>普通浏览器请求。用于确认防护不是“一刀切”，正常流量应从外墙安全通过。</p>
+                <div class="drill-meta"><code>203.0.113.60</code><span>预期 HTTP 200</span></div>
+                <button class="btn btn-outline btn-wide" type="button" data-drill="normal">发起演练</button>
+              </article>
+            </div>
+            <aside class="card drill-result-card" aria-labelledby="drillResultTitle">
+              <header class="card-head">
+                <div><span class="eyebrow">AFTER ACTION</span><h2 id="drillResultTitle">演练回执</h2></div>
+              </header>
+              <div id="drillResult" class="drill-result-empty">
+                <span class="result-orbit" aria-hidden="true"></span>
+                <p>选择左侧任一场景，观察请求如何穿过各层城防。</p>
+                <small>所有演练仅影响本机演练数据。</small>
+              </div>
+              <div class="drill-notes">
+                <h3>演练提示</h3>
+                <ul>
+                  <li>同一个来源 IP 连续演练会累加风险分；封禁后需到“封禁名册”解封才能继续。</li>
+                  <li>“触碰诱饵”和“令牌桶洪水”都会触发自动封禁。</li>
+                  <li>演练结束后，可在烽火事件流查看每一条决策证据。</li>
+                </ul>
+              </div>
+            </aside>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <noscript><div class="noscript">城防控制台需要启用 JavaScript。你仍可使用 CLI：<code>python -m citadel status</code>。</div></noscript>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

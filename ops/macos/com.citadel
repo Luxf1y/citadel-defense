@@ -1,0 +1,4 @@
+# Citadel macOS Packet Filter anchor (loaded in the com.citadel namespace).
+# The table contains only public, safety-checked IPs from Citadel's active bans.
+table <citadel_blocklist> persist
+block drop in quick from <citadel_blocklist> to any

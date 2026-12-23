@@ -1,0 +1,254 @@
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import mimetypes
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, Optional
+from urllib.parse import parse_qs, urlsplit
+
+from .service import Citadel
+from .simulator import Simulator
+
+
+LOGGER = logging.getLogger("citadel.control")
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class ControlServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, service: Citadel):
+        self.service = service
+        self.simulator = Simulator(service) if service.config.demo else None
+        super().__init__((service.config.control.host, service.config.control.port), ControlHandler)
+
+
+class ControlHandler(BaseHTTPRequestHandler):
+    server: ControlServer
+    server_version = "CitadelControl"
+    sys_version = ""
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        LOGGER.debug("%s - %s", self.client_address[0], fmt % args)
+
+    def do_GET(self) -> None:
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:
+        self._dispatch("POST")
+
+    def _dispatch(self, method: str) -> None:
+        try:
+            self._route(method)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception:
+            LOGGER.exception("control request failed")
+            self._json(500, {"error": "internal_error", "message": "控制台内部错误，请查看服务日志"})
+
+    def _route(self, method: str) -> None:
+        service = self.server.service
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query, keep_blank_values=True)
+
+        if method == "GET" and path == "/healthz":
+            self._json(200, {"ok": True, "name": "citadel-control"})
+            return
+        if method == "GET" and (path == "/" or path.startswith("/static/")):
+            self._serve_static(path)
+            return
+        if not path.startswith("/api/"):
+            self._json(404, {"error": "not_found"})
+            return
+        if not self._authorized(service):
+            self._json(
+                401,
+                {"error": "unauthorized", "message": "需要有效的控制台令牌"},
+                {"WWW-Authenticate": 'Bearer realm="citadel-control"'},
+            )
+            return
+
+        if method == "GET" and path == "/api/overview":
+            self._json(200, service.overview())
+            return
+        if method == "GET" and path == "/api/events":
+            limit = self._positive_int(query.get("limit", ["80"])[0], 80, 1, 500)
+            ip = query.get("ip", [None])[0] or None
+            layer = query.get("layer", [None])[0] or None
+            severity = query.get("min_severity", [None])[0] or None
+            items = service.list_events(limit=limit, ip=ip, layer=layer, min_severity=severity)
+            self._json(200, {"events": items, "count": len(items)})
+            return
+        if method == "GET" and path == "/api/bans":
+            active_only = query.get("active_only", ["0"])[0] in {"1", "true", "yes"}
+            self._json(200, {"bans": service.list_bans(active_only=active_only)})
+            return
+        if method == "GET" and path == "/api/feed":
+            self._json(200, service.feed_details())
+            return
+        if method == "GET" and path == "/api/evidence":
+            ip = query.get("ip", [""])[0]
+            try:
+                payload = service.export_evidence(ip)
+            except ValueError as exc:
+                self._json(400, {"error": "bad_request", "message": str(exc)})
+                return
+            self._json(200, payload)
+            return
+        if method == "GET" and path == "/api/integrity":
+            self._json(200, service.integrity.status())
+            return
+        if method == "POST":
+            self._route_post(path, service)
+            return
+        self._json(405, {"error": "method_not_allowed"})
+
+    def _route_post(self, path: str, service: Citadel) -> None:
+        if path == "/api/sync":
+            result = service.sync_feed(trigger="dashboard")
+            self._json(200, result)
+            return
+        if path == "/api/integrity/check":
+            self._json(200, service.run_integrity_check())
+            return
+        if path == "/api/simulate":
+            if self.server.simulator is None or not service.config.demo:
+                self._json(403, {"error": "demo_only", "message": "演练接口只在 demo 模式开放"})
+                return
+            body = self._read_json()
+            if body is None:
+                return
+            kind = str(body.get("kind", ""))
+            supplied_ip = body.get("ip")
+            try:
+                result = self.server.simulator.run(kind, str(supplied_ip) if supplied_ip else None)
+            except ValueError as exc:
+                self._json(400, {"error": "bad_request", "message": str(exc)})
+                return
+            self._json(200, result)
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        if path == "/api/ban":
+            try:
+                minutes = int(body.get("minutes", 60))
+                reason = str(body.get("reason") or "管理员手动封禁")
+                ban = service.ban_ip(str(body.get("ip", "")), minutes=minutes, reason=reason)
+            except (ValueError, TypeError) as exc:
+                self._json(400, {"error": "bad_request", "message": str(exc)})
+                return
+            self._json(200, {"ok": True, "ban": ban})
+            return
+        if path == "/api/unban":
+            try:
+                result = service.unban_ip(str(body.get("ip", "")))
+            except ValueError as exc:
+                self._json(400, {"error": "bad_request", "message": str(exc)})
+                return
+            self._json(200 if result.get("ok") else 404, result)
+            return
+        self._json(404, {"error": "not_found"})
+
+    def _authorized(self, service: Citadel) -> bool:
+        header = self.headers.get("Authorization", "")
+        if not header.startswith("Bearer "):
+            return False
+        supplied = header[len("Bearer ") :].strip()
+        return hmac.compare_digest(supplied, service.token)
+
+    def _read_json(self) -> Optional[Dict[str, Any]]:
+        length_header = self.headers.get("Content-Length", "0")
+        try:
+            length = int(length_header)
+        except ValueError:
+            self._json(400, {"error": "bad_request", "message": "Content-Length 无效"})
+            return None
+        if length < 0 or length > 65536:
+            self._json(413, {"error": "payload_too_large"})
+            return None
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._json(400, {"error": "bad_request", "message": "请求体必须是 JSON"})
+            return None
+        if not isinstance(value, dict):
+            self._json(400, {"error": "bad_request", "message": "JSON 根节点必须是对象"})
+            return None
+        return value
+
+    @staticmethod
+    def _positive_int(raw: str, default: int, low: int, high: int) -> int:
+        try:
+            return max(low, min(high, int(raw)))
+        except (TypeError, ValueError):
+            return default
+
+    def _serve_static(self, path: str) -> None:
+        if path == "/":
+            relative = "index.html"
+        elif path.startswith("/static/"):
+            relative = path[len("/static/") :]
+        else:
+            self._json(404, {"error": "not_found"})
+            return
+        if not relative or ".." in relative or relative.startswith("/"):
+            self._json(404, {"error": "not_found"})
+            return
+        target = (STATIC_DIR / relative).resolve()
+        try:
+            target.relative_to(STATIC_DIR.resolve())
+        except ValueError:
+            self._json(404, {"error": "not_found"})
+            return
+        if not target.is_file():
+            self._json(404, {"error": "not_found"})
+            return
+        data = target.read_bytes()
+        content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        if content_type.startswith("text/") or content_type in {"application/javascript", "application/json"}:
+            content_type += "; charset=utf-8"
+        extra = {
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": (
+                "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+                "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+            ),
+        }
+        self._respond(200, data, content_type, extra)
+
+    def _json(self, status: int, payload: Any, extra: Optional[Dict[str, str]] = None) -> None:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self._respond(status, body, "application/json; charset=utf-8", extra)
+
+    def _respond(self, status: int, body: bytes, content_type: str, extra: Optional[Dict[str, str]] = None) -> None:
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
+            for key, value in (extra or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            if self.command != "HEAD" and body:
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+def run_control(service: Citadel) -> ControlServer:
+    server = ControlServer(service)
+    thread = threading.Thread(target=server.serve_forever, name="citadel-control", daemon=True)
+    thread.start()
+    return server

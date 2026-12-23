@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "feed": "citadel-demo",
+  "version": 2026122201,
+  "generated_at": "2026-12-22T09:14:13Z",
+  "files": [
+    {
+      "name": "malicious_ips.json",
+      "kind": "ip_feed",
+      "sha256": "f84badd5db5ffc7d9e718c38fcce87480022f65b11db8ec24165733bc783e299"
+    },
+    {
+      "name": "waf_rules.json",
+      "kind": "rule_pack",
+      "sha256": "eb1513a920210205bb569de56909f1eb12f9806bc54ff1e265a89c771f2128a8"
+    }
+  ],
+  "signature": "29t5HRrj4L717aAuz+l6qrsYo/gFTznSzoGdr5klOGQsItGxNh2W3JTbU1i6PCrM0yUtbdXX3GaSEYTkTQocDQ=="
+}

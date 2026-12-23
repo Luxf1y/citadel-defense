@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "generated_at": "2026-12-22T09:00:00Z",
+  "entries": [
+    {
+      "ip": "203.0.113.77",
+      "score": 98,
+      "expires_at": "2027-12-31T23:59:59Z",
+      "tags": ["demo", "scanner", "bruteforce"],
+      "reason": "演练用文档地址：连续扫描与登录爆破"
+    },
+    {
+      "ip": "203.0.113.78",
+      "score": 92,
+      "expires_at": "2027-12-31T23:59:59Z",
+      "tags": ["demo", "webshell"],
+      "reason": "演练用文档地址：WebShell 回连特征"
+    },
+    {
+      "ip": "198.51.100.24",
+      "score": 88,
+      "expires_at": "2027-12-31T23:59:59Z",
+      "tags": ["demo", "credential-stuffing"],
+      "reason": "演练用文档地址：撞库来源"
+    }
+  ]
+}

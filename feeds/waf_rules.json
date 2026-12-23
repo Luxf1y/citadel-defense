@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "rules": [
+    {
+      "id": "ext.scanner.ua",
+      "fields": ["user_agent"],
+      "pattern": "\\b(?:wpscan|whatweb|feroxbuster|ffuf)\\b",
+      "score": 55,
+      "severity": "high",
+      "message": "补充扫描器指纹"
+    },
+    {
+      "id": "ext.probe.phpunit",
+      "fields": ["path", "query"],
+      "pattern": "/eval-stdin\\.php",
+      "score": 65,
+      "severity": "critical",
+      "message": "PHPUnit 远程代码执行探测"
+    },
+    {
+      "id": "ext.probe.secret-files",
+      "fields": ["path"],
+      "pattern": "/(?:\\.aws/credentials|\\.docker/config\\.json|\\.kube/config)\\b",
+      "score": 55,
+      "severity": "high",
+      "message": "云端或容器凭据文件探测"
+    },
+    {
+      "id": "ext.probe.backup",
+      "fields": ["path"],
+      "pattern": "\\.(?:bak|old|swp|sql|tar\\.gz)$",
+      "score": 40,
+      "severity": "high",
+      "message": "疑似备份或源代码残留文件探测"
+    },
+    {
+      "id": "ext.xss.svg",
+      "fields": ["path", "query", "body"],
+      "pattern": "<svg\\b[^>]*\\bonload\\s*=",
+      "score": 40,
+      "severity": "high",
+      "message": "SVG 事件处理器型 XSS 特征"
+    },
+    {
+      "id": "ext.probe.graphql",
+      "fields": ["path", "query", "body"],
+      "pattern": "__schema\\s*\\{|introspectionquery",
+      "score": 30,
+      "severity": "medium",
+      "message": "GraphQL 结构探测"
+    }
+  ],
+  "tests": [
+    {
+      "name": "phpunit probe",
+      "method": "GET",
+      "path": "/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php",
+      "match": true
+    },
+    {
+      "name": "normal upload endpoint",
+      "method": "POST",
+      "path": "/api/upload",
+      "body": "{\"name\":\"holiday-photo.jpg\"}",
+      "user_agent": "Mozilla/5.0",
+      "match": false
+    }
+  ]
+}

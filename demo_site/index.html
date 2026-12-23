@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>青岚城 · 城防文化馆</title>
+  <style>
+    :root { color-scheme: light; --ink:#2d2a24; --paper:#f3ecdc; --red:#a8452f; --gold:#a47b3f; }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--ink); background: var(--paper); font-family: "Songti SC","STSong",Georgia,serif; }
+    .hero { min-height: 88vh; display: grid; place-items: center; padding: 48px 24px; text-align: center;
+      background:
+        radial-gradient(650px 380px at 80% 15%, rgba(168,69,47,.13), transparent 65%),
+        radial-gradient(650px 380px at 15% 90%, rgba(164,123,63,.15), transparent 62%),
+        var(--paper); }
+    .inner { max-width: 760px; }
+    .seal { display: inline-grid; place-items: center; width: 58px; height: 58px; margin-bottom: 24px;
+      border: 2px solid var(--red); border-radius: 6px; color: var(--red); font-size: 32px; transform: rotate(-3deg); }
+    .eyebrow { color: var(--red); font-family: ui-monospace,monospace; font-size: 11px; letter-spacing: .24em; }
+    h1 { margin: 16px 0; font-size: clamp(42px, 8vw, 84px); font-weight: 500; letter-spacing: .12em; line-height: 1.1; }
+    .lead { max-width: 580px; margin: 0 auto 28px; color: #655c4d; font-size: 16px; line-height: 1.9; }
+    .chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+    .chips span { padding: 7px 14px; border: 1px solid rgba(45,42,36,.2); border-radius: 99px; background: rgba(255,255,255,.25); font-size: 12px; }
+    .note { margin-top: 38px; color: #857a69; font-family: ui-monospace,monospace; font-size: 10px; letter-spacing: .08em; }
+    .strip { padding: 22px 24px; border-top: 1px solid rgba(45,42,36,.12); background: #e9dfca; text-align: center; color: #6e6454; font-size: 12px; line-height: 1.8; }
+    code { padding: 2px 6px; border-radius: 4px; background: rgba(45,42,36,.08); }
+  </style>
+</head>
+<body>
+  <section class="hero">
+    <div class="inner">
+      <div class="seal" aria-hidden="true">岚</div>
+      <div class="eyebrow">QINGLAN CITADEL · CULTURE MUSEUM</div>
+      <h1>青岚城</h1>
+      <p class="lead">一座从护城河到帅帐都仍在呼吸的城。这里展示古代城防的层次与秩序：不是一堵墙，而是让每一道门都成为下一层防线的开始。</p>
+      <div class="chips">
+        <span>护城河 · 水波与距离</span>
+        <span>外墙 · 城门与守望</span>
+        <span>瓮城 · 转折与诱敌</span>
+        <span>内墙 · 秩序与底线</span>
+        <span>烽火台 · 讯号与联动</span>
+        <span>帅帐 · 研判与调度</span>
+      </div>
+      <p class="note">这是一份受城防网关保护的本地演示页面 · 正常访客会被放行</p>
+    </div>
+  </section>
+  <div class="strip">
+    你正在通过 <strong>城防 Citadel</strong> 的受保护入口访问此页。尝试访问 <code>/.env</code> 将进入瓮城诱饵，而不是真实文件系统。
+  </div>
+</body>
+</html>
